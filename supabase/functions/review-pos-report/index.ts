@@ -164,6 +164,26 @@ Deno.serve(async (req: Request) => {
       if (report.status !== 'parsed') {
         throw new HttpError(409, "This report needs review (totals or date don't match), so it can't be confirmed. Re-upload the correct report.");
       }
+
+      // Every person-account with sales or tips must be matched: an unmatched
+      // one would silently drop out of Calculate (its tips unpaid, its sales
+      // not tipped out). Manager-override and delivery accounts are exempt.
+      const { data: openLines, error: openErr } = await admin
+        .from('pos_report_lines')
+        .select('pos_employee_name, account_kind, net_sales_cents, card_tips_cents, cash_tips_cents')
+        .eq('report_id', reportId)
+        .is('staff_member_id', null);
+      if (openErr) throw new Error(`unmatched check failed: ${openErr.message}`);
+      const mustMatch = (openLines ?? []).filter((l) =>
+        (l.account_kind ?? 'staff') === 'staff' &&
+        ((l.net_sales_cents ?? 0) !== 0 || (l.card_tips_cents ?? 0) !== 0 || (l.cash_tips_cents ?? 0) !== 0));
+      if (mustMatch.length > 0) {
+        throw new HttpError(
+          409,
+          `Match these accounts first. They have sales or tips: ${mustMatch.map((l) => l.pos_employee_name).join(', ')}.`,
+        );
+      }
+
       const { error: confErr } = await admin
         .from('pos_reports')
         .update({ status: 'confirmed', confirmed_by: user.id, confirmed_at: new Date().toISOString(), updated_at: new Date().toISOString() })

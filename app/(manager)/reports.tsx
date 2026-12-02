@@ -87,6 +87,36 @@ type RecentReport = {
   report_totals: UploadResult['totals'] | null;
 };
 
+// ── Does a Squirrel account name look like the staff member it's matched to? ──
+// Forgiving on spelling (SPENSER → Spencer) but catches a different person
+// (AINSLEY J → Aine Maher). Bar accounts are shared, so they're not checked.
+function editDistance(a: string, b: string): number {
+  const dp = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) dp[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    }
+  }
+  return dp[a.length][b.length];
+}
+
+function nameWords(name: string): string[] {
+  return name.toUpperCase().replace(/[^A-Z ]/g, ' ').split(/\s+/).filter((w) => w.length >= 2);
+}
+
+function namesLookAlike(posName: string, staffName: string): boolean {
+  if (/\bBAR\b/i.test(posName)) return true;
+  const pos = nameWords(posName);
+  const staff = nameWords(staffName);
+  if (pos.length === 0 || staff.length === 0) return true;
+  return pos.some((p) => staff.some((st) => {
+    if (p === st) return true;
+    if (Math.min(p.length, st.length) >= 3 && (p.startsWith(st) || st.startsWith(p)) && Math.abs(p.length - st.length) <= 1) return true;
+    return Math.min(p.length, st.length) >= 5 && editDistance(p, st) <= 2;
+  }));
+}
+
 function weekday(date: string): string {
   const d = new Date(`${date}T12:00:00`);
   return isNaN(d.getTime()) ? '' : d.toLocaleDateString('en-CA', { weekday: 'short' });
@@ -266,13 +296,39 @@ export default function ReportsScreen() {
 
   function confirmReport() {
     if (!review) return;
-    const unmatched = review.lines.filter((l) => (l.account_kind ?? 'staff') === 'staff' && !l.staff_member_id);
-    const note = unmatched.length
-      ? `${unmatched.length} account(s) are not matched to staff, so their sales and tips won't fill into Calculate: ${unmatched.map((l) => l.pos_employee_name).join(', ')}.`
-      : 'Every account is matched.';
+    const people = review.lines.filter((l) => (l.account_kind ?? 'staff') === 'staff');
+    const hasMoney = (l: ReviewLine) =>
+      (l.net_sales_cents ?? 0) !== 0 || (l.card_tips_cents ?? 0) !== 0 || (l.cash_tips_cents ?? 0) !== 0;
+
+    // Accounts with sales or tips must be matched, or their money drops out of Calculate.
+    const mustMatch = people.filter((l) => !l.staff_member_id && hasMoney(l));
+    if (mustMatch.length > 0) {
+      setReviewError(`Match these accounts first. They have sales or tips: ${mustMatch.map((l) => l.pos_employee_name).join(', ')}.`);
+      return;
+    }
+
+    const staffNames = new Map(review.staff.map((st) => [st.id, st.name]));
+    const doubtful = people.filter((l) => {
+      const name = l.staff_member_id ? staffNames.get(l.staff_member_id) : undefined;
+      return !!name && !namesLookAlike(l.pos_employee_name, name);
+    });
+    const emptyUnmatched = people.filter((l) => !l.staff_member_id && !hasMoney(l));
+
+    const notes: string[] = [];
+    if (doubtful.length) {
+      notes.push(
+        `⚠ Check ${doubtful.length === 1 ? 'this match' : 'these matches'}. The names don't look alike:\n` +
+        doubtful.map((l) => `${l.pos_employee_name} → ${staffNames.get(l.staff_member_id as string)}`).join('\n'),
+      );
+    }
+    if (emptyUnmatched.length) {
+      notes.push(`Not matched (no sales or tips): ${emptyUnmatched.map((l) => l.pos_employee_name).join(', ')}.`);
+    }
+    if (!notes.length) notes.push('Every account with sales or tips is matched.');
+
     confirmPopup(
       `Confirm report for ${review.report.business_date}?`,
-      `${note}\n\nOnce confirmed, these figures fill into Calculate for this date.`,
+      `${notes.join('\n\n')}\n\nOnce confirmed, these figures fill into Calculate for this date.`,
       () => callReview({ action: 'confirm', report_id: review.report.id }),
     );
   }
@@ -467,6 +523,9 @@ export default function ReportsScreen() {
                           </Text>
                         </Pressable>
                       )}
+                      {kind === 'staff' && matched && !namesLookAlike(l.pos_employee_name, matched.name) && (
+                        <Text style={s.mismatch}>⚠ Check this match. The names don't look alike.</Text>
+                      )}
                     </View>
                     <Text style={[s.td, s.colNum]}>{money(l.net_sales_cents)}</Text>
                     <Text style={[s.td, s.colNum]}>{money(l.card_tips_cents + l.cash_tips_cents)}</Text>
@@ -570,6 +629,7 @@ const s = StyleSheet.create({
   kind: { fontSize: 11, color: '#9ca3af' },
   matched: { fontSize: 13, color: '#4ade80', fontWeight: '600' },
   unmatched: { fontSize: 13, color: '#93a8f4', fontWeight: '600' },
+  mismatch: { fontSize: 12, color: '#f59e0b', fontWeight: '700', marginTop: 2 },
   picker: { backgroundColor: '#0b0f0e', borderRadius: 8, padding: 8, gap: 4 },
   option: { paddingVertical: 8, paddingHorizontal: 8, borderRadius: 6, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   optionText: { color: '#e5e7eb', fontSize: 14 },
