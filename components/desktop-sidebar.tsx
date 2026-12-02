@@ -52,7 +52,6 @@ export const DesktopSidebar = memo(function DesktopSidebar() {
 
       <View style={styles.footer}>
         <Text style={styles.footerText}>Data stored in Canada</Text>
-        <Text style={styles.footerText}>Data: ca-central-1</Text>
       </View>
     </View>
   );

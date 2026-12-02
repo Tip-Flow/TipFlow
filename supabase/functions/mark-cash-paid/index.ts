@@ -46,7 +46,7 @@ Deno.serve(async (req: Request) => {
     if (cls !== 'cash') return respond({ error: 'This person is not set to be paid in cash.' }, 409);
 
     const { data: saved } = await admin.from('tip_allocations')
-      .update({ paid_at: new Date().toISOString(), eft_ref: 'CASH' })
+      .update({ paid_at: new Date().toISOString(), eft_ref: 'CASH', paid_by: user.id })
       .eq('id', id).is('paid_at', null).is('eft_ref', null)
       .select('id').maybeSingle();
     if (!saved) return respond({ error: 'This payout changed just now. Refresh and try again.' }, 409);

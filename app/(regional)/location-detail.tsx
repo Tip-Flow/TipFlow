@@ -13,6 +13,7 @@ import { supabase } from '../../lib/supabase';
 import { TipRulesEditor } from '../../components/TipRulesEditor';
 import { setActiveLocation } from '../../lib/activeLocation';
 import { ApprovalsPanel } from '../../components/ApprovalsPanel';
+import { OwnerControls } from '../../components/OwnerControls';
 import { useFocusEffect } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
@@ -285,6 +286,11 @@ export default function LocationDetail() {
         {/* Payouts a GM changed by hand, waiting for the owner/regional manager */}
         <View style={styles.section}>
           <ApprovalsPanel locationId={locationId ?? null} />
+        </View>
+
+        {/* Alerts, approval limit and change log: owner/regional only */}
+        <View style={styles.section}>
+          <OwnerControls locationId={locationId ?? null} />
         </View>
 
         {/* KPI cards */}

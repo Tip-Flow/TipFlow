@@ -1,6 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { canActOnLocation, canEditRules } from '../_shared/access.ts';
-import { DEFAULT_TIP_RULES, validateTipRules, type TipRule } from '../_shared/tipRules.ts';
+import { DEFAULT_TIP_RULES, describeTipRule, validateTipRules, type TipRule } from '../_shared/tipRules.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -41,7 +41,7 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(400, 'Invalid request body');
     }
     const action = String(body.action ?? '');
-    if (!['get', 'save'].includes(action)) throw new HttpError(400, 'Unknown action');
+    if (!['get', 'save', 'preview'].includes(action)) throw new HttpError(400, 'Unknown action');
     const locationId = typeof body.location_id === 'string' ? body.location_id : '';
     if (!UUID_RE.test(locationId)) throw new HttpError(400, 'location_id is required');
 
@@ -73,6 +73,64 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(403, 'This location does not belong to your account');
     }
     const canEdit = await canEditRules(admin, user, locationId);
+
+    // ── preview: what these rules would have done on the last confirmed night ─
+    if (action === 'preview') {
+      const { rules: draft, error } = validateTipRules(body.rules);
+      if (error) throw new HttpError(400, error);
+      const { data: rep } = await admin
+        .from('pos_reports').select('id, business_date')
+        .eq('location_id', locationId).eq('status', 'confirmed')
+        .order('business_date', { ascending: false }).limit(1).maybeSingle();
+      if (!rep) return respond({ preview: null, message: 'No confirmed end-of-night report yet to test on.' });
+
+      const { data: lines } = await admin
+        .from('pos_report_lines')
+        .select('staff_member_id, account_kind, net_sales_cents, card_tips_cents, cash_tips_cents')
+        .eq('report_id', rep.id);
+      let serverSales = 0, serverTips = 0, barSales = 0, barTips = 0;
+      const servers = new Set<string>();
+      for (const l of lines ?? []) {
+        const tips = Number(l.card_tips_cents ?? 0) + Number(l.cash_tips_cents ?? 0);
+        if (l.account_kind === 'bar') { barSales += Number(l.net_sales_cents ?? 0); barTips += tips; continue; }
+        if (!l.staff_member_id) continue;
+        servers.add(l.staff_member_id);
+        serverSales += Number(l.net_sales_cents ?? 0);
+        serverTips += tips;
+      }
+
+      const work = (rules: TipRule[]) => {
+        const lines = rules.filter((x) => x.percent > 0).map((x) => ({
+          rule: describeTipRule(x),
+          giver: x.giver,
+          receiver: x.receiver,
+          cents: Math.round(((x.giver === 'servers' ? serverSales : barSales) * x.percent) / 100),
+        }));
+        const byReceiver: Record<string, number> = {};
+        for (const l of lines) byReceiver[l.receiver] = (byReceiver[l.receiver] ?? 0) + l.cents;
+        const serversGive = lines.filter((l) => l.giver === 'servers').reduce((t, l) => t + l.cents, 0);
+        const barGives = lines.filter((l) => l.giver === 'bar').reduce((t, l) => t + l.cents, 0);
+        return { lines, by_receiver: byReceiver, servers_give: serversGive, servers_keep: serverTips - serversGive, bar_gives: barGives };
+      };
+
+      const { data: sets } = await admin
+        .from('tip_rule_sets').select('effective_from, rules')
+        .eq('location_id', locationId).order('effective_from', { ascending: false }).limit(50);
+      const current = ((sets ?? []) as Array<{ effective_from: string; rules: unknown }>).find((x) => String(x.effective_from) <= String(rep.business_date));
+
+      return respond({
+        preview: {
+          date: rep.business_date,
+          servers: servers.size,
+          server_sales: serverSales,
+          server_tips: serverTips,
+          bar_sales: barSales,
+          bar_tips: barTips,
+          draft: work(draft),
+          current: work((current?.rules ?? DEFAULT_TIP_RULES) as TipRule[]),
+        },
+      });
+    }
 
     // ── save ─────────────────────────────────────────────────────────────────
     if (action === 'save') {

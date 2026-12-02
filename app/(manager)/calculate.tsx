@@ -296,6 +296,8 @@ export default function CalculateScreen() {
   // Changes made by hand: held for the owner/regional manager's approval.
   const [approvalFlags, setApprovalFlags] = useState<Record<string, { name: string; changes: string[] }> | null>(null);
   const [approvalReason, setApprovalReason] = useState('');
+  // People Push or the report says worked, but who were switched off.
+  const [switchedOff, setSwitchedOff] = useState<Array<{ id: string; name: string; why: string }>>([]);
   // Every staff member at the location (any role), for bar crews.
   const [directory, setDirectory] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [barPots, setBarPots] = useState<BarPot[]>([]);
@@ -1205,18 +1207,37 @@ export default function CalculateScreen() {
     return flags;
   }
 
-  // Save & Pay Out: if anything was changed by hand, ask why first.
+  // Anyone Push or the report says worked who has been switched off.
+  function computeSwitchedOff(): Array<{ id: string; name: string; why: string }> {
+    const out: Array<{ id: string; name: string; why: string }> = [];
+    for (const p of [...servers, ...supportStaff]) {
+      if (p.included) continue;
+      const hrs = pushHours[p.id];
+      const rv = reportValues[p.id];
+      if (hrs !== undefined && hrs > 0) out.push({ id: p.id, name: p.name, why: `Push has ${hrs}h for them` });
+      else if (rv && rv.tipsCents > 0) out.push({ id: p.id, name: p.name, why: `On the report with $${centsToDisplay(rv.tipsCents)} tips` });
+    }
+    return out;
+  }
+
+  // Save & Pay Out: if anything was changed by hand, or someone who worked
+  // was switched off, ask why first.
   function handleSavePress() {
     const flags = computeApprovalFlags();
-    if (Object.keys(flags).length === 0) {
+    const off = computeSwitchedOff();
+    if (Object.keys(flags).length === 0 && off.length === 0) {
       handleSaveAndPayout(null);
       return;
     }
     setApprovalReason('');
+    setSwitchedOff(off);
     setApprovalFlags(flags);
   }
 
-  async function handleSaveAndPayout(held: { flags: Record<string, { name: string; changes: string[] }>; reason: string } | null) {
+  async function handleSaveAndPayout(
+    held: { flags: Record<string, { name: string; changes: string[] }>; reason: string } | null,
+    off: { people: Array<{ id: string; name: string; why: string }>; reason: string } | null = null,
+  ) {
     if (!summary || !housePoolAllocations || !barResult || !locationId) return;
 
     // Support staff who earned tips on their own report account (e.g. the bar
@@ -1447,23 +1468,25 @@ export default function CalculateScreen() {
         throw updateError;
       }
 
-      // Update house pool balance
-      const { data: locBalance } = await supabase
-        .from('locations')
-        .select('house_pool_balance')
-        .eq('id', locationId)
-        .single();
-      const currentBalance = locBalance?.house_pool_balance ?? 0;
-      const { error: balanceError } = await supabase
-        .from('locations')
-        .update({ house_pool_balance: currentBalance + barResult.poolCents })
-        .eq('id', locationId);
-      if (balanceError) {
-        console.log('[SaveAndPayout] locations UPDATE error:', JSON.stringify(balanceError));
-        throw balanceError;
-      }
+      // The house pool is paid out to support staff with each shift, so no
+      // balance is carried on the location any more.
 
       console.log('[SaveAndPayout] success — shiftId:', shiftId);
+
+      // Tell the regional manager who was switched off, and why.
+      if (off && off.people.length) {
+        const { error: offErr } = await supabase.functions.invoke('raise-alert', {
+          body: {
+            kind: 'switched_off',
+            location_id: locationId,
+            shift_name: shiftName.trim(),
+            shift_date: shiftDate,
+            people: off.people.map((p) => ({ staff_id: p.id, name: p.name, why_on: p.why })),
+            reason: off.reason,
+          },
+        });
+        if (offErr) console.warn('[SaveAndPayout] switched-off alert failed:', offErr.message);
+      }
 
       // Dismiss keyboard — native uses Keyboard.dismiss(), web blurs the active element
       Keyboard.dismiss();
@@ -2161,12 +2184,24 @@ export default function CalculateScreen() {
       >
         <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center', padding: 20 }}>
           <View style={{ backgroundColor: CARD, borderColor: BORDER, borderWidth: 1, borderRadius: 18, padding: 20, width: '100%', maxWidth: 560, maxHeight: '90%', gap: 12 }}>
-            <Text style={styles.modalTitle}>Changes need approval</Text>
-            <Text style={[styles.staffRole, { lineHeight: 19 }]}>
-              These were changed or added by hand, so their payouts wait for your regional manager's approval.
-              Everyone else is paid as normal.
-            </Text>
+            <Text style={styles.modalTitle}>{Object.keys(approvalFlags ?? {}).length ? 'Changes need approval' : 'Someone who worked is switched off'}</Text>
+            {Object.keys(approvalFlags ?? {}).length > 0 && (
+              <Text style={[styles.staffRole, { lineHeight: 19 }]}>
+                These were changed or added by hand, so their payouts wait for your regional manager's approval.
+                Everyone else is paid as normal.
+              </Text>
+            )}
             <ScrollView style={{ maxHeight: 260 }} contentContainerStyle={{ gap: 10 }}>
+              {switchedOff.length > 0 && (
+                <View style={{ gap: 4 }}>
+                  <Text style={[styles.staffRole, { lineHeight: 19 }]}>
+                    Switched off, but Push or the report says they worked. They won't be paid for this shift, and your regional manager is told why.
+                  </Text>
+                  {switchedOff.map((p) => (
+                    <Text key={p.id} style={[styles.staffRole, { color: AMBER }]}>• {p.name}: {p.why}</Text>
+                  ))}
+                </View>
+              )}
               {Object.entries(approvalFlags ?? {}).map(([id, f]) => (
                 <View key={id} style={{ gap: 2 }}>
                   <Text style={styles.staffName}>{f.name}</Text>
@@ -2197,11 +2232,17 @@ export default function CalculateScreen() {
                 disabled={approvalReason.trim().length < 5}
                 onPress={() => {
                   const flags = approvalFlags ?? {};
+                  const reason = approvalReason.trim();
                   setApprovalFlags(null);
-                  handleSaveAndPayout({ flags, reason: approvalReason.trim() });
+                  handleSaveAndPayout(
+                    Object.keys(flags).length ? { flags, reason } : null,
+                    switchedOff.length ? { people: switchedOff, reason } : null,
+                  );
                 }}
               >
-                <Text style={{ color: '#ffffff', fontWeight: '800' }}>Save, hold these for approval</Text>
+                <Text style={{ color: '#ffffff', fontWeight: '800' }}>
+                  {Object.keys(approvalFlags ?? {}).length ? 'Save, hold these for approval' : 'Save'}
+                </Text>
               </Pressable>
             </View>
           </View>

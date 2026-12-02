@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Animated,
   Modal,
+  TextInput,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -91,6 +92,39 @@ export default function MyTipsScreen() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>('history');
+  // "I worked but wasn't included": tells the owner/regional manager.
+  const [missedOpen, setMissedOpen] = useState(false);
+  const [missedDate, setMissedDate] = useState('');
+  const [missedNote, setMissedNote] = useState('');
+  const [missedBusy, setMissedBusy] = useState(false);
+  const [missedMsg, setMissedMsg] = useState('');
+
+  function openMissed() {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    setMissedDate(d.toLocaleDateString('en-CA'));
+    setMissedNote('');
+    setMissedMsg('');
+    setMissedOpen(true);
+  }
+
+  async function sendMissed() {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(missedDate.trim())) { setMissedMsg('Enter the date as YYYY-MM-DD.'); return; }
+    setMissedBusy(true);
+    setMissedMsg('');
+    try {
+      const { data, error } = await supabase.functions.invoke('raise-alert', {
+        body: { kind: 'missing_shift', date: missedDate.trim(), note: missedNote },
+      });
+      if (error || data?.error) throw new Error(data?.error ?? 'Could not send it. Try again.');
+      setMissedMsg('Sent. Your manager will check it and add you if you were missed.');
+      setTimeout(() => setMissedOpen(false), 2500);
+    } catch (e) {
+      setMissedMsg(e instanceof Error ? e.message : 'Could not send it. Try again.');
+    } finally {
+      setMissedBusy(false);
+    }
+  }
 
   // EFT modal state
   const [confirmVisible, setConfirmVisible] = useState(false);
@@ -332,6 +366,33 @@ export default function MyTipsScreen() {
                 </View>
               </View>
             </View>
+
+            <Pressable onPress={openMissed} style={styles.missedBtn}>
+              <Text style={styles.missedBtnText}>🙋 I worked but wasn't included</Text>
+            </Pressable>
+
+            <Modal visible={missedOpen} transparent animationType="fade" onRequestClose={() => setMissedOpen(false)}>
+              <View style={styles.missedOverlay}>
+                <View style={styles.missedBox}>
+                  <Text style={styles.missedTitle}>Missed off a shift?</Text>
+                  <Text style={styles.missedSub}>Tell us the date. Your manager and regional manager will see it and check Push and the report.</Text>
+                  <Text style={styles.missedLabel}>Date you worked (YYYY-MM-DD)</Text>
+                  <TextInput style={styles.missedInput} value={missedDate} onChangeText={setMissedDate} placeholder="2026-12-01" placeholderTextColor="#6b7a74" />
+                  <Text style={styles.missedLabel}>Anything else? (optional)</Text>
+                  <TextInput style={[styles.missedInput, { minHeight: 70 }]} value={missedNote} onChangeText={setMissedNote}
+                    placeholder="e.g. covered the PM bar, forgot to punch in" placeholderTextColor="#6b7a74" multiline />
+                  {!!missedMsg && <Text style={styles.missedSub}>{missedMsg}</Text>}
+                  <View style={{ flexDirection: 'row', gap: 10 }}>
+                    <Pressable style={styles.missedCancel} onPress={() => setMissedOpen(false)}>
+                      <Text style={styles.missedCancelText}>Cancel</Text>
+                    </Pressable>
+                    <Pressable style={styles.missedSend} onPress={sendMissed} disabled={missedBusy}>
+                      {missedBusy ? <ActivityIndicator color="#fff" /> : <Text style={styles.missedSendText}>Send</Text>}
+                    </Pressable>
+                  </View>
+                </View>
+              </View>
+            </Modal>
 
             {/* Tabs */}
             <View style={styles.tabs}>
@@ -589,6 +650,18 @@ export default function MyTipsScreen() {
 }
 
 const styles = StyleSheet.create({
+  missedBtn: { borderColor: '#f59e0b', borderWidth: 1, borderRadius: 12, paddingVertical: 10, alignItems: 'center', marginBottom: 12 },
+  missedBtnText: { color: '#f59e0b', fontWeight: '700', fontSize: 14 },
+  missedOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center', padding: 20 },
+  missedBox: { backgroundColor: '#162019', borderColor: '#1f3028', borderWidth: 1, borderRadius: 18, padding: 20, width: '100%', maxWidth: 460, gap: 10 },
+  missedTitle: { fontSize: 20, fontWeight: '800', color: '#e8f0ec' },
+  missedSub: { fontSize: 13, color: '#9db8ad', lineHeight: 19 },
+  missedLabel: { fontSize: 12, fontWeight: '700', color: '#6b7a74' },
+  missedInput: { borderColor: '#1f3028', borderWidth: 1, borderRadius: 10, padding: 10, color: '#e8f0ec', fontSize: 15 },
+  missedCancel: { flex: 1, borderColor: '#4169E1', borderWidth: 1, borderRadius: 10, paddingVertical: 12, alignItems: 'center' },
+  missedCancelText: { color: '#4169E1', fontWeight: '700' },
+  missedSend: { flex: 1, backgroundColor: '#4169E1', borderRadius: 10, paddingVertical: 12, alignItems: 'center' },
+  missedSendText: { color: '#fff', fontWeight: '800' },
   safe: { flex: 1, backgroundColor: BG },
   scroll: { flex: 1, backgroundColor: BG },
   content: { paddingHorizontal: 16, paddingBottom: 32, gap: 12 },

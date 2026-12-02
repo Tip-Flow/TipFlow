@@ -28,6 +28,50 @@ const BORDER = '#1f3028';
 type Draft = { key: number; giver: TipGiver; receiver: TipReceiver; percent: string; basis: TipBasis; split: TipSplit };
 type History = { effective_from: string; rules: TipRule[]; created_at: string };
 
+// Starting points. The percentages are placeholders: set your own before saving.
+const TEMPLATES: Array<{ name: string; note: string; rules: TipRule[] }> = [
+  {
+    name: 'Bar + house pool',
+    note: 'Servers tip out the bar and the support staff.',
+    rules: [
+      { giver: 'servers', receiver: 'bar', percent: 1.5, basis: 'sales', split: 'hours' },
+      { giver: 'servers', receiver: 'house_pool', percent: 1.5, basis: 'sales', split: 'hours' },
+      { giver: 'bar', receiver: 'house_pool', percent: 1, basis: 'sales', split: 'hours' },
+    ],
+  },
+  {
+    name: 'Bar + house pool + kitchen',
+    note: 'Adds a kitchen share from servers and the bar.',
+    rules: [
+      { giver: 'servers', receiver: 'bar', percent: 1.5, basis: 'sales', split: 'hours' },
+      { giver: 'servers', receiver: 'house_pool', percent: 1.5, basis: 'sales', split: 'hours' },
+      { giver: 'servers', receiver: 'kitchen', percent: 1, basis: 'sales', split: 'hours' },
+      { giver: 'bar', receiver: 'house_pool', percent: 1, basis: 'sales', split: 'hours' },
+      { giver: 'bar', receiver: 'kitchen', percent: 0.5, basis: 'sales', split: 'hours' },
+    ],
+  },
+  {
+    name: 'House pool only',
+    note: 'One tip-out from servers, shared by everyone in support.',
+    rules: [
+      { giver: 'servers', receiver: 'house_pool', percent: 3, basis: 'sales', split: 'hours' },
+    ],
+  },
+];
+
+type PreviewSide = {
+  lines: Array<{ rule: string; giver: string; receiver: string; cents: number }>;
+  by_receiver: Record<string, number>;
+  servers_give: number;
+  servers_keep: number;
+  bar_gives: number;
+};
+type Preview = {
+  date: string; servers: number; server_sales: number; server_tips: number; bar_sales: number; bar_tips: number;
+  draft: PreviewSide; current: PreviewSide;
+};
+const money = (c: number) => `${c < 0 ? '−' : ''}$${(Math.abs(c) / 100).toFixed(2)}`;
+
 let nextKey = 1;
 const toDraft = (r: TipRule): Draft => ({ key: nextKey++, ...r, percent: String(r.percent) });
 const today = () => new Date().toLocaleDateString('en-CA');
@@ -85,6 +129,9 @@ export function TipRulesEditor({ locationId }: { locationId: string | null }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState('');
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [previewMsg, setPreviewMsg] = useState('');
+  const [previewing, setPreviewing] = useState(false);
 
   const apply = (data: any) => {
     setCanEdit(!!data?.can_edit);
@@ -119,6 +166,34 @@ export function TipRulesEditor({ locationId }: { locationId: string | null }) {
     setError('');
     setSaved('');
     setEditing(true);
+  }
+
+  function applyTemplate(t: (typeof TEMPLATES)[number]) {
+    setDrafts(t.rules.map(toDraft));
+    setPreview(null);
+    setPreviewMsg(`Started from "${t.name}". Set your own percentages, then test them.`);
+  }
+
+  // What the draft rules would have done on the last confirmed night, next to the rules in force.
+  async function testOnLastNight() {
+    if (!locationId) return;
+    setPreviewing(true);
+    setPreviewMsg('');
+    try {
+      const payload = drafts.map((d) => ({
+        giver: d.giver, receiver: d.receiver, percent: Number(d.percent), basis: d.basis, split: d.split,
+      }));
+      const { data, error: fnErr } = await supabase.functions.invoke('tip-rules', {
+        body: { action: 'preview', location_id: locationId, rules: payload },
+      });
+      if (fnErr) throw new Error(await fnErrorMessage(fnErr, 'Could not test the rules.'));
+      setPreview((data?.preview ?? null) as Preview | null);
+      if (!data?.preview) setPreviewMsg(data?.message ?? 'Nothing to test on yet.');
+    } catch (e) {
+      setPreviewMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPreviewing(false);
+    }
   }
 
   function patch(key: number, p: Partial<Draft>) {
@@ -179,6 +254,14 @@ export function TipRulesEditor({ locationId }: { locationId: string | null }) {
 
       {editing && (
         <>
+          <Text style={s.label}>Start from a template (optional)</Text>
+          <View style={s.chips}>
+            {TEMPLATES.map((t) => (
+              <Pressable key={t.name} style={s.chip} onPress={() => applyTemplate(t)}>
+                <Text style={s.chipText}>{t.name}</Text>
+              </Pressable>
+            ))}
+          </View>
           {drafts.map((d, i) => (
             <View key={d.key} style={s.card}>
               <View style={s.rowHead}>
@@ -240,6 +323,48 @@ export function TipRulesEditor({ locationId }: { locationId: string | null }) {
           >
             <Text style={s.secondaryText}>+ Add rule</Text>
           </Pressable>
+
+          <Pressable style={[s.secondary, previewing && { opacity: 0.6 }]} onPress={testOnLastNight} disabled={previewing}>
+            {previewing ? <ActivityIndicator color={BLUE} /> : <Text style={s.secondaryText}>Test on last night</Text>}
+          </Pressable>
+          {!!previewMsg && <Text style={s.note}>{previewMsg}</Text>}
+          {preview && (
+            <View style={s.card}>
+              <Text style={s.rule}>
+                On {preview.date}: {preview.servers} server{preview.servers === 1 ? '' : 's'} sold {money(preview.server_sales)} and made {money(preview.server_tips)} in tips; the bar sold {money(preview.bar_sales)}.
+              </Text>
+              <View style={s.pvRow}>
+                <Text style={[s.pvCell, s.pvHead, { flex: 2 }]}></Text>
+                <Text style={[s.pvCell, s.pvHead]}>Now</Text>
+                <Text style={[s.pvCell, s.pvHead]}>New</Text>
+              </View>
+              {(['bar', 'house_pool', 'kitchen'] as TipReceiver[]).map((rc) => {
+                const now = preview.current.by_receiver[rc] ?? 0;
+                const neu = preview.draft.by_receiver[rc] ?? 0;
+                if (!now && !neu) return null;
+                return (
+                  <View key={rc} style={s.pvRow}>
+                    <Text style={[s.pvCell, { flex: 2 }]}>To {RECEIVER_LABELS[rc]}</Text>
+                    <Text style={s.pvCell}>{money(now)}</Text>
+                    <Text style={[s.pvCell, neu !== now && { color: BLUE, fontWeight: '700' }]}>{money(neu)}</Text>
+                  </View>
+                );
+              })}
+              <View style={s.pvRow}>
+                <Text style={[s.pvCell, { flex: 2, fontWeight: '700' }]}>Servers keep</Text>
+                <Text style={s.pvCell}>{money(preview.current.servers_keep)}</Text>
+                <Text style={[s.pvCell, { fontWeight: '700' }, preview.draft.servers_keep !== preview.current.servers_keep && { color: BLUE }]}>{money(preview.draft.servers_keep)}</Text>
+              </View>
+              {preview.server_tips > 0 && (
+                <Text style={s.sub}>
+                  Servers would keep {Math.round((preview.draft.servers_keep / preview.server_tips) * 100)}% of their tips (now {Math.round((preview.current.servers_keep / preview.server_tips) * 100)}%).
+                </Text>
+              )}
+              {preview.draft.servers_keep < 0 && (
+                <Text style={s.error}>Servers would give out more than they made in tips that night.</Text>
+              )}
+            </View>
+          )}
 
           <Text style={s.label}>These rules start on (YYYY-MM-DD)</Text>
           <TextInput
@@ -316,4 +441,7 @@ const s = StyleSheet.create({
   histRow: { borderBottomColor: BORDER, borderBottomWidth: 1, paddingVertical: 8, gap: 2 },
   histDate: { fontSize: 13, color: WHITE, fontWeight: '700' },
   histRule: { fontSize: 12, color: MUTED },
+  pvRow: { flexDirection: 'row', alignItems: 'center', borderBottomColor: BORDER, borderBottomWidth: 1, paddingVertical: 4 },
+  pvCell: { flex: 1, fontSize: 13, color: WHITE, fontVariant: ['tabular-nums'] },
+  pvHead: { color: MUTED, fontWeight: '700', fontSize: 11 },
 });
