@@ -14,6 +14,7 @@ import { useFocusEffect } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { getDailyQuote, Quote } from '../../lib/quotes';
+import { PayoutStatement, type Breakdown, type Statement } from '../../components/PayoutStatement';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -39,7 +40,9 @@ type Payout = {
   amount: number;
   paidAt: string;
   shiftName: string;
+  shiftDate: string;
   eftRef: string | null;
+  breakdown: Breakdown | null;
 };
 
 type HeroData = {
@@ -81,6 +84,8 @@ export default function MyTipsScreen() {
   const [staffQuote, setStaffQuote] = useState<Quote | null>(null);
   const [hero, setHero] = useState<HeroData | null>(null);
   const [payouts, setPayouts] = useState<Payout[]>([]);
+  // Tap a payout to see how it was worked out.
+  const [statement, setStatement] = useState<Statement | null>(null);
   const [unpaidCents, setUnpaidCents] = useState(0);
   const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
   const [loading, setLoading] = useState(true);
@@ -141,7 +146,7 @@ export default function MyTipsScreen() {
       const [paidRes, unpaidRes, requestsRes] = await Promise.all([
         supabase
           .from('tip_allocations')
-          .select('id, calculated_amount, paid_at, eft_ref, shift_id, shifts(name, date)')
+          .select('id, calculated_amount, paid_at, eft_ref, shift_id, breakdown, shifts(name, date)')
           .eq('staff_id', member.id)
           .not('paid_at', 'is', null)
           .order('paid_at', { ascending: false })
@@ -197,7 +202,9 @@ export default function MyTipsScreen() {
           amount: a.calculated_amount ?? 0,
           paidAt: a.paid_at ?? '',
           shiftName: (a.shifts as any)?.name ?? 'Shift',
+          shiftDate: (a.shifts as any)?.date ?? '',
           eftRef: a.eft_ref,
+          breakdown: ((a as any).breakdown ?? null) as Breakdown | null,
         }))
       );
 
@@ -353,8 +360,17 @@ export default function MyTipsScreen() {
                       <Text style={styles.cardTitle}>Recent Payouts</Text>
                     </View>
                     {payouts.slice(0, 10).map((p, i) => (
-                      <View
+                      <Pressable
                         key={p.id}
+                        onPress={() => setStatement({
+                          staffName: hero?.staffName ?? 'You',
+                          shiftName: p.shiftName,
+                          // A bare date is read as local midnight, so it isn't shown a day early.
+                          date: p.shiftDate ? formatDate(`${p.shiftDate}T00:00:00`) : formatDate(p.paidAt),
+                          amountCents: p.amount,
+                          breakdown: p.breakdown,
+                          paid: true,
+                        })}
                         style={[styles.payoutItem, i < Math.min(payouts.length, 10) - 1 && styles.payoutItemBorder]}>
                         <View style={styles.payoutLeft}>
                           <Text style={styles.payoutAmount}>
@@ -369,8 +385,9 @@ export default function MyTipsScreen() {
                           {p.eftRef ? (
                             <Text style={styles.payoutRef}>EFT · {p.eftRef}</Text>
                           ) : null}
+                          <Text style={styles.payoutRef}>Details ›</Text>
                         </View>
-                      </View>
+                      </Pressable>
                     ))}
                   </View>
                 ) : (
@@ -506,6 +523,7 @@ export default function MyTipsScreen() {
       </ScrollView>
 
       {/* Confirm EFT Modal */}
+      <PayoutStatement statement={statement} onClose={() => setStatement(null)} />
       <Modal
         visible={confirmVisible}
         transparent

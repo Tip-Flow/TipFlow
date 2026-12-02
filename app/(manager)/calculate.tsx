@@ -864,16 +864,16 @@ export default function CalculateScreen() {
       return;
     }
 
+    // Servers' hours aren't used in the maths, so only sales and tips are required.
     const missingData = activeServers.filter(
       (s) =>
         dollarsToCents(s.sales) <= 0 ||
-        dollarsToCents(s.tipsEarned) <= 0 ||
-        parseFloat(s.hoursWorked) <= 0,
+        dollarsToCents(s.tipsEarned) <= 0,
     );
     if (missingData.length > 0) {
       showAlert(
         'Missing data',
-        `Enter sales, tips earned, and hours for: ${missingData.map((s) => s.name).join(', ')}`,
+        `Enter sales and tips earned for: ${missingData.map((s) => s.name).join(', ')}`,
       );
       return;
     }
@@ -1085,106 +1085,146 @@ export default function CalculateScreen() {
       summary.perServerBreakdown.reduce((sum, s) => sum + s.tipsEarned, 0) + supportReportTipsCents + barTipsCents;
     const totalSalesCents = summary.perServerBreakdown.reduce((sum, s) => sum + s.sales, 0);
 
-    const directTotals = getDirectTipOutTotals();
+    // ── One payout line per person, with a statement of how it was worked out ──
+    // Each line on the statement is + (money in) or − (a tip-out). The payout
+    // is their total. Saved with the allocation so it can be shown any time
+    // in Payouts and the staff app.
+    type Line = { label: string; cents: number };
+    type Person = { staffId: string; hours: number; role: string; lines: Line[]; server?: ShiftSummaryResult['perServerBreakdown'][number] };
+    const money = (c: number) => `$${centsToDisplay(c)}`;
+    const hrs = (h: number) => `${Math.round(h * 100) / 100}h`;
+    const splitOf = (receiver: TipReceiver) => tipRules.find((r) => r.receiver === receiver)?.split ?? 'hours';
+    const shareNote = (a: HousePoolAllocation, group: HousePoolAllocation[], receiver: TipReceiver) => {
+      if (splitOf(receiver) === 'equal') return `equal share of ${group.length}`;
+      const total = group.reduce((t, g) => t + g.hoursWorked, 0);
+      return `${hrs(a.hoursWorked)} of ${hrs(total)}`;
+    };
+    const housePct = tipRules
+      .filter((r) => r.giver === 'servers' && r.receiver === 'house_pool')
+      .reduce((t, r) => t + r.percent, 0);
+    const crewIds = new Set(barResult.tipOutShares.map((a) => a.staffId).concat(barResult.pots.flatMap((p) => p.shares.map((a) => a.staffId))));
 
-    // Build allocations array (shift_id placeholder replaced below)
-    function buildAllocations(shiftId: string): object[] {
-      const rows: object[] = [];
+    function buildPeople(): Person[] {
+      const people = new Map<string, Person>();
+      const get = (staffId: string, rawHours: number, role: string) => {
+        const hours = Number.isFinite(rawHours) && rawHours > 0 ? rawHours : 0; // a blank box is 0h
+        let p = people.get(staffId);
+        if (!p) {
+          p = { staffId, hours, role, lines: [] };
+          people.set(staffId, p);
+        } else if (hours > p.hours) {
+          p.hours = hours;
+        }
+        return p;
+      };
 
       for (const s of summary!.perServerBreakdown) {
-        const directTipOutsTotal = s.directTipOuts.reduce((sum, t) => sum + t.amount, 0);
-        rows.push({
-          shift_id: shiftId,
-          staff_id: s.id,
-          hours_worked: s.hoursWorked,
-          role_weight: 1.0,
-          server_sales: s.sales,
-          total_tip_out: s.totalTipOut,
-          direct_tip_outs: directTipOutsTotal,
-          house_pool_contribution: s.housePoolContribution,
-          tips_kept: s.tipsKept,
-          calculated_amount: s.tipsKept,
-        });
+        const p = get(s.id, s.hoursWorked, 'server');
+        p.server = s;
+        p.lines.push({ label: 'Tips earned', cents: s.tipsEarned });
+        for (const t of s.directTipOuts) {
+          const to = t.role === 'bartender' ? 'the bar' : t.role === 'kitchen' ? 'the kitchen' : t.role;
+          p.lines.push({ label: `Tip-out to ${to} (${t.percentage}% of ${money(s.sales)} sales)`, cents: -t.amount });
+        }
+        if (s.housePoolContribution > 0) {
+          p.lines.push({ label: `Tip-out to the house pool (${housePct}% of ${money(s.sales)} sales)`, cents: -s.housePoolContribution });
+        }
       }
 
-      for (const a of housePoolAllocations!) {
-        rows.push({
-          shift_id: shiftId,
-          staff_id: a.staffId,
-          hours_worked: a.hoursWorked,
-          role_weight: 0,
-          calculated_amount: a.calculatedAmount,
-        });
-      }
-
-      // Bar: the servers' bartender tip-out, then each bar pot, split by hours.
-      for (const a of barResult!.tipOutShares) {
-        if (a.calculatedAmount <= 0) continue;
-        rows.push({
-          shift_id: shiftId,
-          staff_id: a.staffId,
-          hours_worked: a.hoursWorked,
-          role_weight: 0,
-          calculated_amount: a.calculatedAmount,
-        });
-      }
       for (const pot of barResult!.pots) {
+        const outs = pot.outs.filter((o) => o.cents > 0);
+        const after = outs.length ? `, after ${outs.map((o) => `${o.percent}% of bar sales to the ${o.receiver === 'house_pool' ? 'house pool' : o.receiver}`).join(' and ')}` : '';
         for (const a of pot.shares) {
           if (a.calculatedAmount <= 0) continue;
-          rows.push({
-            shift_id: shiftId,
-            staff_id: a.staffId,
-            hours_worked: a.hoursWorked,
-            role_weight: 0,
-            calculated_amount: a.calculatedAmount,
+          get(a.staffId, a.hoursWorked, 'bar').lines.push({
+            label: `${pot.name} tips (${hrs(a.hoursWorked)} of ${hrs(pot.shares.reduce((t, g) => t + g.hoursWorked, 0))}${after})`,
+            cents: a.calculatedAmount,
           });
         }
       }
-
+      for (const a of barResult!.tipOutShares) {
+        if (a.calculatedAmount <= 0) continue;
+        get(a.staffId, a.hoursWorked, 'bar').lines.push({
+          label: `Bar tip-out from servers (${shareNote(a, barResult!.tipOutShares, 'bar')})`,
+          cents: a.calculatedAmount,
+        });
+      }
       for (const a of barResult!.kitchenShares) {
         if (a.calculatedAmount <= 0) continue;
-        rows.push({
-          shift_id: shiftId,
-          staff_id: a.staffId,
-          hours_worked: a.hoursWorked,
-          role_weight: 0,
-          calculated_amount: a.calculatedAmount,
+        get(a.staffId, a.hoursWorked, 'kitchen').lines.push({
+          label: `Kitchen tip-out (${shareNote(a, barResult!.kitchenShares, 'kitchen')})`,
+          cents: a.calculatedAmount,
         });
       }
-
-      for (const [role, totalAmount] of Object.entries(directTotals)) {
-        if (role === 'bartender' || role === 'kitchen') continue; // paid above
-        const recipients = supportStaff.filter(
-          (s) => s.included && s.role === role && parseFloat(s.hoursWorked) > 0,
-        );
-        if (recipients.length === 0) continue;
-        const perPerson = Math.floor(totalAmount / recipients.length);
-        let leftover = totalAmount - perPerson * recipients.length;
-        for (const r of recipients) {
-          const amount = leftover > 0 ? perPerson + 1 : perPerson;
-          if (leftover > 0) leftover--;
-          rows.push({
-            shift_id: shiftId,
-            staff_id: r.id,
-            hours_worked: parseFloat(r.hoursWorked) || 0,
-            role_weight: 0,
-            calculated_amount: amount,
-          });
-        }
+      for (const a of housePoolAllocations!) {
+        if (a.calculatedAmount <= 0) continue;
+        const role = supportStaff.find((x) => x.id === a.staffId)?.role ?? 'support';
+        get(a.staffId, a.hoursWorked, role).lines.push({
+          label: `House pool share (${shareNote(a, housePoolAllocations!, 'house_pool')})`,
+          cents: a.calculatedAmount,
+        });
       }
-
       for (const s of supportReportTips) {
-        rows.push({
-          shift_id: shiftId,
-          staff_id: s.id,
-          hours_worked: parseFloat(s.hoursWorked) || 0,
-          role_weight: 0,
-          calculated_amount: s.reportTipsCents,
+        const role = crewIds.has(s.id) ? 'bar' : s.role;
+        get(s.id, parseFloat(s.hoursWorked) || 0, role).lines.push({
+          label: 'Own tips on the end-of-night report',
+          cents: s.reportTipsCents,
         });
       }
-
-      return rows;
+      return [...people.values()];
     }
+
+    function buildAllocations(shiftId: string): object[] {
+      return buildPeople()
+        .map((p) => {
+          const total = p.lines.reduce((t, l) => t + l.cents, 0);
+          const breakdown = {
+            role: p.role,
+            hours: p.hours,
+            sales_cents: p.server?.sales ?? null,
+            lines: p.lines,
+            total_cents: total,
+            rules: rulesInfo,
+          };
+          if (p.server) {
+            const s = p.server;
+            return {
+              shift_id: shiftId,
+              staff_id: p.staffId,
+              hours_worked: p.hours,
+              role_weight: 1.0,
+              server_sales: s.sales,
+              total_tip_out: s.totalTipOut,
+              direct_tip_outs: s.directTipOuts.reduce((t, x) => t + x.amount, 0),
+              house_pool_contribution: s.housePoolContribution,
+              tips_kept: s.tipsKept,
+              calculated_amount: total,
+              breakdown,
+            };
+          }
+          return {
+            shift_id: shiftId,
+            staff_id: p.staffId,
+            hours_worked: p.hours,
+            role_weight: 0,
+            calculated_amount: total,
+            breakdown,
+          };
+        })
+        .filter((row: any) => row.role_weight === 1.0 || row.calculated_amount !== 0);
+    }
+
+    // The whole shift at a glance, kept with the shift.
+    const shiftBreakdown = {
+      rules: rulesInfo,
+      tip_rules: tipRules,
+      servers_keep_cents: summary.totalTipsKept,
+      bar_tipout_cents: barResult.tipOutCents,
+      bar_pots: barResult.pots.map((p) => ({ name: p.name, tips_cents: p.tipsCents, outs: p.outs, net_cents: p.netCents })),
+      house_pool_cents: barResult.poolCents,
+      kitchen_cents: barResult.kitchenCents,
+      report_tips_cents: supportReportTipsCents,
+    };
 
     setSaving(true);
     try {
@@ -1196,45 +1236,29 @@ export default function CalculateScreen() {
       console.log('[SaveAndPayout] totalTipsCents:', totalTipsCents, 'totalSalesCents:', totalSalesCents);
       console.log('[SaveAndPayout] allocations to insert:', JSON.stringify(allocations, null, 2));
 
+      // Order matters: store the payouts first and only then mark the shift
+      // calculated, so a failed save never leaves a shift without payouts.
       if (activeShiftId) {
-        // Update existing active shift
-        const { error: updateError } = await supabase
-          .from('shifts')
-          .update({
-            name: shiftName.trim(),
-            date: shiftDate,
-            total_tips: totalTipsCents,
-            total_sales: totalSalesCents,
-            status: 'calculated',
-          })
-          .eq('id', activeShiftId);
-        if (updateError) {
-          console.log('[SaveAndPayout] shifts UPDATE error:', JSON.stringify(updateError));
-          throw updateError;
-        }
-
-        // Replace stub allocations with calculated ones
+        shiftId = activeShiftId;
         const { error: deleteError } = await supabase
           .from('tip_allocations')
           .delete()
-          .eq('shift_id', activeShiftId);
+          .eq('shift_id', shiftId);
         if (deleteError) {
           console.log('[SaveAndPayout] tip_allocations DELETE error:', JSON.stringify(deleteError));
           throw deleteError;
         }
-
-        shiftId = activeShiftId;
       } else {
-        // Create a brand-new shift
+        // A brand-new shift starts as active until its payouts are stored.
         const { data: shiftData, error: shiftError } = await supabase
           .from('shifts')
           .insert({
             location_id: locationId,
             date: shiftDate,
             name: shiftName.trim(),
-            total_tips: totalTipsCents,
-            total_sales: totalSalesCents,
-            status: 'calculated',
+            total_tips: 0,
+            total_sales: 0,
+            status: 'active',
             pos_source: 'manual',
           })
           .select('id')
@@ -1254,6 +1278,22 @@ export default function CalculateScreen() {
       if (allocError) {
         console.log('[SaveAndPayout] tip_allocations INSERT error:', JSON.stringify(allocError));
         throw allocError;
+      }
+
+      const { error: updateError } = await supabase
+        .from('shifts')
+        .update({
+          name: shiftName.trim(),
+          date: shiftDate,
+          total_tips: totalTipsCents,
+          total_sales: totalSalesCents,
+          status: 'calculated',
+          breakdown: shiftBreakdown,
+        })
+        .eq('id', shiftId);
+      if (updateError) {
+        console.log('[SaveAndPayout] shifts UPDATE error:', JSON.stringify(updateError));
+        throw updateError;
       }
 
       // Update house pool balance

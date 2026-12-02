@@ -14,6 +14,7 @@ import { useFocusEffect } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { useWebFocus } from '@/hooks/useWebFocus';
+import { PayoutStatement, EFT_FEE_CENTS, type Breakdown, type Statement } from '../../components/PayoutStatement';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -37,6 +38,7 @@ type StaffChip = {
   staff_name: string;
   payout_method: string | null;
   calculated_amount: number;
+  breakdown: Breakdown | null;
 };
 
 type PendingShift = {
@@ -57,6 +59,7 @@ type HistoryAllocation = {
   payout_method: string | null;
   calculated_amount: number;
   paid_at: string | null;
+  breakdown: Breakdown | null;
 };
 
 type PayoutRequest = {
@@ -116,6 +119,8 @@ export default function PayoutsScreen() {
   const [payingShiftId, setPayingShiftId] = useState<string | null>(null);
   const [processingRequestId, setProcessingRequestId] = useState<string | null>(null);
   const [confirmShift, setConfirmShift] = useState<PendingShift | null>(null);
+  // The statement pop-up: one person's payout and how it was worked out.
+  const [statement, setStatement] = useState<Statement | null>(null);
 
   // ── Toast banner ──────────────────────────────────────────────────────────
   const bannerOpacity = useRef(new Animated.Value(0)).current;
@@ -154,14 +159,14 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, total_tips, locations(id, name), tip_allocations(id, staff_id, calculated_amount, staff_members(name, payout_method))'
+            'id, name, date, total_tips, locations(id, name), tip_allocations(id, staff_id, calculated_amount, breakdown, staff_members(name, payout_method))'
           )
           .in('status', ['calculated', 'pending'])
           .order('date', { ascending: false }),
         supabase
           .from('shifts')
           .select(
-            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, staff_members(name, payout_method))'
+            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
           )
           .eq('status', 'paid')
           .order('date', { ascending: false })
@@ -192,7 +197,8 @@ export default function PayoutsScreen() {
           staff_name: a.staff_members?.name ?? 'Unknown',
           payout_method: a.staff_members?.payout_method ?? null,
           calculated_amount: a.calculated_amount,
-        })),
+          breakdown: (a.breakdown ?? null) as Breakdown | null,
+        })).sort((x: StaffChip, y: StaffChip) => x.staff_name.localeCompare(y.staff_name, undefined, { sensitivity: 'base' })),
       }));
 
       const historyRows: HistoryAllocation[] = [];
@@ -206,6 +212,7 @@ export default function PayoutsScreen() {
             payout_method: a.staff_members?.payout_method ?? null,
             calculated_amount: a.calculated_amount,
             paid_at: a.paid_at,
+            breakdown: (a.breakdown ?? null) as Breakdown | null,
           });
         }
       }
@@ -368,14 +375,20 @@ export default function PayoutsScreen() {
               </View>
               <Text style={styles.tableCell}>{formatDate(shift.date)}</Text>
               <View style={{ flex: 2 }}>
-                {shift.allocations.slice(0, 3).map((chip) => (
-                  <Text key={chip.id} style={styles.tableStaffRow}>
-                    {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}
-                  </Text>
+                {shift.allocations.map((chip) => (
+                  <Pressable
+                    key={chip.id}
+                    onPress={() => setStatement({
+                      staffName: chip.staff_name, shiftName: shift.name, date: formatDate(shift.date),
+                      amountCents: chip.calculated_amount, breakdown: chip.breakdown,
+                    })}
+                  >
+                    <Text style={styles.tableStaffRow}>
+                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)} ›
+                    </Text>
+                  </Pressable>
                 ))}
-                {shift.allocations.length > 3 && (
-                  <Text style={styles.tableMoreStaff}>+{shift.allocations.length - 3} more</Text>
-                )}
+                <Text style={styles.tableMoreStaff}>Tap a name to see how it was worked out</Text>
               </View>
               <Text style={styles.tableTotalAmount}>{formatCents(shift.total_tips)}</Text>
               <Pressable
@@ -410,11 +423,18 @@ export default function PayoutsScreen() {
             {shift.allocations.length > 0 && (
               <View style={styles.staffChips}>
                 {shift.allocations.map((chip) => (
-                  <View key={chip.id} style={styles.chip}>
+                  <Pressable
+                    key={chip.id}
+                    style={styles.chip}
+                    onPress={() => setStatement({
+                      staffName: chip.staff_name, shiftName: shift.name, date: formatDate(shift.date),
+                      amountCents: chip.calculated_amount, breakdown: chip.breakdown,
+                    })}
+                  >
                     <Text style={styles.chipEmoji}>{payoutMethodEmoji(chip.payout_method)}</Text>
                     <Text style={styles.chipName}>{chip.staff_name}</Text>
                     <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}</Text>
-                  </View>
+                  </Pressable>
                 ))}
               </View>
             )}
@@ -537,10 +557,14 @@ export default function PayoutsScreen() {
             <Text style={[styles.tableHeadCell, { width: 80 }]}>Status</Text>
           </View>
           {history.map((item, index) => (
-            <View
+            <Pressable
               key={item.id}
+              onPress={() => setStatement({
+                staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
+                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: true,
+              })}
               style={[styles.tableRow, index < history.length - 1 && styles.tableRowBorder]}>
-              <Text style={[styles.tableShiftName, { flex: 2 }]}>{item.staff_name}</Text>
+              <Text style={[styles.tableShiftName, { flex: 2 }]}>{item.staff_name} ›</Text>
               <Text style={[styles.tableCell, { flex: 2 }]}>{item.shift_name}</Text>
               <Text style={styles.tableCell}>{formatDate(item.shift_date)}</Text>
               <Text style={styles.tableCell}>{payoutMethodLabel(item.payout_method)}</Text>
@@ -548,20 +572,24 @@ export default function PayoutsScreen() {
               <View style={[styles.sentBadge, { width: 68 }]}>
                 <Text style={styles.sentText}>Sent</Text>
               </View>
-            </View>
+            </Pressable>
           ))}
         </View>
       ) : (
         <View style={styles.historyCard}>
           {history.map((item, index) => (
-            <View
+            <Pressable
               key={item.id}
+              onPress={() => setStatement({
+                staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
+                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: true,
+              })}
               style={[
                 styles.historyRow,
                 index < history.length - 1 && styles.historyRowBorder,
               ]}>
               <View style={styles.historyLeft}>
-                <Text style={styles.historyName}>{item.staff_name}</Text>
+                <Text style={styles.historyName}>{item.staff_name} ›</Text>
                 <Text style={styles.historyShift}>
                   {item.shift_name} · {formatDate(item.shift_date)}
                 </Text>
@@ -573,7 +601,7 @@ export default function PayoutsScreen() {
                   <Text style={styles.sentText}>Sent</Text>
                 </View>
               </View>
-            </View>
+            </Pressable>
           ))}
         </View>
       )}
@@ -590,6 +618,8 @@ export default function PayoutsScreen() {
           <Text style={styles.bannerText}>{bannerMessage}</Text>
         </Animated.View>
       )}
+
+      <PayoutStatement statement={statement} onClose={() => setStatement(null)} />
 
       {/* EFT confirmation modal */}
       <Modal
@@ -620,6 +650,9 @@ export default function PayoutsScreen() {
               <Text style={styles.modalTotalLabel}>Total</Text>
               <Text style={styles.modalTotalAmount}>{formatCents(confirmShift?.total_tips ?? 0)}</Text>
             </View>
+            <Text style={styles.modalShiftDate}>
+              {(confirmShift?.allocations ?? []).filter((c) => c.calculated_amount > 0).length} payments. A ${(EFT_FEE_CENTS / 100).toFixed(2)} EFT fee is taken from each one.
+            </Text>
 
             <View style={styles.modalButtons}>
               <Pressable style={styles.modalCancelBtn} onPress={() => setConfirmShift(null)}>
