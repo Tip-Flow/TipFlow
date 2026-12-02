@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation, canEditRules } from '../_shared/access.ts';
 import { DEFAULT_TIP_RULES, validateTipRules, type TipRule } from '../_shared/tipRules.ts';
 
 const corsHeaders = {
@@ -67,18 +68,11 @@ Deno.serve(async (req: Request) => {
     if (locErr) throw new Error(`location lookup failed: ${locErr.message}`);
     if (!loc) throw new HttpError(404, 'Location not found');
 
-    const { data: mgrRows, error: mgrErr } = await admin
-      .from('managers')
-      .select('role, location_id, organisation_id')
-      .ilike('email', email);
-    if (mgrErr) throw new Error(`manager lookup failed: ${mgrErr.message}`);
-
-    const isAdmin = ADMIN_EMAILS.includes(email);
-    const isRegional = (mgrRows ?? []).some((m) =>
-      m.role === 'regional_manager' && !!loc.organisation_id && m.organisation_id === loc.organisation_id);
-    const isGm = (mgrRows ?? []).some((m) => m.role === 'location_manager' && m.location_id === locationId);
-    const canEdit = isAdmin || isRegional;
-    if (!canEdit && !isGm) throw new HttpError(403, 'This location does not belong to your account');
+    // GMs view the rules; owners and regional managers of the location change them.
+    if (!(await canActOnLocation(admin, user, locationId))) {
+      throw new HttpError(403, 'This location does not belong to your account');
+    }
+    const canEdit = await canEditRules(admin, user, locationId);
 
     // ── save ─────────────────────────────────────────────────────────────────
     if (action === 'save') {

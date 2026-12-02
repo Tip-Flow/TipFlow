@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 import { createUser, createTransaction } from '../_shared/zumrails.ts';
 
 const corsHeaders = {
@@ -120,15 +121,8 @@ async function loadAllocationTarget(admin: any, id: string): Promise<Target> {
 
 // deno-lint-ignore no-explicit-any
 async function mayActOnLocation(admin: any, user: { id: string; email?: string }, locationId: string): Promise<boolean> {
-  if (ADMIN_EMAILS.includes(user.email ?? '')) return true;
-  const { data: loc } = await admin.from('locations').select('organisation_id').eq('id', locationId).maybeSingle();
-  let { data: mgrs } = await admin.from('managers').select('location_id, organisation_id').eq('auth_user_id', user.id);
-  if ((!mgrs || mgrs.length === 0) && user.email) {
-    ({ data: mgrs } = await admin.from('managers').select('location_id, organisation_id').eq('email', user.email));
-  }
-  // deno-lint-ignore no-explicit-any
-  return (mgrs ?? []).some((m: any) =>
-    m.location_id === locationId || (m.organisation_id && loc?.organisation_id === m.organisation_id));
+  // GM for their location, regional for their assigned ones, owner for all of theirs.
+  return await canActOnLocation(admin, user, locationId);
 }
 
 // True only when we know no transfer was created (safe to release the claim).

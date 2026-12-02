@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -63,16 +64,7 @@ Deno.serve(async (req: Request) => {
     if (authErr || !user) throw new HttpError(401, 'Unauthorized');
 
     const isAdmin = ADMIN_EMAILS.includes(user.email ?? '');
-    const managesLocation = async (locId: string) => {
-      if (isAdmin) return true;
-      const { data: mgrRows, error: mgrErr } = await admin
-        .from('managers')
-        .select('id')
-        .eq('email', user.email ?? '')
-        .eq('location_id', locId)
-        .limit(1);
-      return !mgrErr && !!mgrRows && mgrRows.length > 0;
-    };
+    const managesLocation = async (locId: string) => isAdmin || canActOnLocation(admin, user, locId);
 
     // ── list ─────────────────────────────────────────────────────────────────
     if (action === 'list') {

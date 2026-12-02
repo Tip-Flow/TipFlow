@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -189,8 +190,9 @@ Deno.serve(async (req: Request) => {
     if (cmErr) throw new Error(`caller lookup failed: ${cmErr.message}`);
     const managesLocation = (locId: string) =>
       (callerMgrs ?? []).some((m) => m.location_id === locId);
-    const isRegionalOf = (org: string) =>
-      (callerMgrs ?? []).some((m) => m.role === 'regional_manager' && m.organisation_id === org);
+    const isOwnerOf = (org: string) =>
+      (callerMgrs ?? []).some((m) => m.role === 'owner' && m.organisation_id === org);
+    const isOwnerOrRegional = (callerMgrs ?? []).some((m) => m.role === 'owner' || m.role === 'regional_manager');
 
     // ── The location (if any) and the organisation it belongs to ─────────────
     let loc: Record<string, unknown> | null = null;
@@ -207,8 +209,8 @@ Deno.serve(async (req: Request) => {
     let recordId: string | null = null;
 
     if (role === 'regional_manager') {
-      if (!isAdmin) throw new HttpError(403, 'Only Mise admins can invite regional managers');
       if (!orgId) throw new HttpError(400, 'organisation_id is required');
+      if (!isAdmin && !isOwnerOf(orgId)) throw new HttpError(403, 'Only the owner can invite regional managers');
       const { data: org, error: orgErr } = await admin
         .from('organisations').select('id, name').eq('id', orgId).maybeSingle();
       if (orgErr) throw new Error(`organisation lookup failed: ${orgErr.message}`);
@@ -232,8 +234,9 @@ Deno.serve(async (req: Request) => {
 
     } else if (role === 'location_manager') {
       if (!locationId) throw new HttpError(400, 'location_id is required');
-      if (!isAdmin && !(locOrgId && isRegionalOf(locOrgId))) {
-        throw new HttpError(403, "Only a Mise admin or this location's regional manager can invite its managers");
+      // The owner, or a regional manager who looks after this location.
+      if (!isAdmin && !(isOwnerOrRegional && await canActOnLocation(admin, user, locationId))) {
+        throw new HttpError(403, "Only this location's owner or regional manager can invite its managers");
       }
       const { data: existing } = await admin
         .from('managers').select('id')
@@ -254,7 +257,7 @@ Deno.serve(async (req: Request) => {
       // Staff roles: an existing staff record at this location is required.
       if (!locationId) throw new HttpError(400, 'location_id is required');
       if (!staffMemberId) throw new HttpError(400, 'staff_member_id is required');
-      if (!isAdmin && !managesLocation(locationId) && !(locOrgId && isRegionalOf(locOrgId))) {
+      if (!isAdmin && !managesLocation(locationId) && !(await canActOnLocation(admin, user, locationId))) {
         throw new HttpError(403, 'This location does not belong to your account');
       }
       const { data: staffRow, error: staffErr } = await admin

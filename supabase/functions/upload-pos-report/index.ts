@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 import { getDocumentProxy } from 'npm:unpdf';
 import * as XLSX from 'npm:xlsx@0.18.5';
 import { parseSquirrelCashout, type CashoutResult } from '../_shared/cashoutParser.ts';
@@ -130,13 +131,7 @@ Deno.serve(async (req: Request) => {
     // ── Permission: admin, or a manager of THIS location ─────────────────────
     const isAdmin = ADMIN_EMAILS.includes(user.email ?? '');
     if (!isAdmin) {
-      const { data: mgrRows, error: mgrErr } = await admin
-        .from('managers')
-        .select('id')
-        .eq('email', user.email ?? '')
-        .eq('location_id', locationId)
-        .limit(1);
-      if (mgrErr || !mgrRows || mgrRows.length === 0) {
+      if (!(await canActOnLocation(admin, user, locationId))) {
         throw new HttpError(403, 'This location does not belong to your account');
       }
     }

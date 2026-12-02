@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 import { syncPushHours } from '../_shared/pushHours.ts';
 
 const corsHeaders = {
@@ -77,15 +78,8 @@ Deno.serve(async (req: Request) => {
     if (locErr) throw new Error(`location lookup failed: ${locErr.message}`);
     if (!loc) throw new HttpError(404, 'Location not found');
 
-    if (!ADMIN_EMAILS.includes(user.email ?? '')) {
-      const { data: mgrRows, error: mgrErr } = await admin
-        .from('managers')
-        .select('location_id, organisation_id, role')
-        .ilike('email', user.email ?? '');
-      const ok = !mgrErr && (mgrRows ?? []).some((m) =>
-        m.location_id === locationId ||
-        (m.role === 'regional_manager' && !!m.organisation_id && m.organisation_id === loc.organisation_id));
-      if (!ok) throw new HttpError(403, 'This location does not belong to your account');
+    if (!(await canActOnLocation(admin, user, locationId))) {
+      throw new HttpError(403, 'This location does not belong to your account');
     }
 
     // ── read: what's already kept for the date ───────────────────────────────

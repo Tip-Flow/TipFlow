@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -60,13 +61,7 @@ Deno.serve(async (req: Request) => {
       const isAdmin = ADMIN_EMAILS.includes(user.email ?? '');
       if (!isAdmin) {
         // Managers may only relink their OWN location's bank account.
-        const { data: mgrRows, error: mgrErr } = await admin
-          .from('managers')
-          .select('id')
-          .eq('email', user.email ?? '')
-          .eq('location_id', location_id)
-          .limit(1);
-        if (mgrErr || !mgrRows || mgrRows.length === 0) {
+        if (!(await canActOnLocation(admin, user, location_id))) {
           throw new Error('Unauthorized — this location does not belong to your account');
         }
       }

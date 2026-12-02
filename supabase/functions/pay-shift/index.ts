@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { canActOnLocation } from '../_shared/access.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -63,12 +64,8 @@ Deno.serve(async (req: Request) => {
     if (shiftErr) throw new Error(`shift lookup failed: ${shiftErr.message}`);
     if (!shift) throw new HttpError(404, 'Shift not found');
 
-    if (!ADMIN_EMAILS.includes(user.email ?? '')) {
-      const { data: loc } = await admin.from('locations').select('organisation_id').eq('id', shift.location_id).maybeSingle();
-      const { data: mgrs } = await admin.from('managers').select('location_id, organisation_id').ilike('email', user.email ?? '');
-      const ok = (mgrs ?? []).some((m) =>
-        m.location_id === shift.location_id || (!!m.organisation_id && m.organisation_id === loc?.organisation_id));
-      if (!ok) throw new HttpError(403, 'This shift does not belong to your location');
+    if (!(await canActOnLocation(admin, user, shift.location_id))) {
+      throw new HttpError(403, 'This shift does not belong to your location');
     }
 
     if (shift.status === 'paid') return respond({ status: 'paid', message: 'This shift is already paid.' });

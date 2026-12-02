@@ -48,7 +48,8 @@ async function resolveRole(email: string): Promise<'admin' | 'regional' | 'manag
     .maybeSingle();
   console.log('[resolveRole] managers — data:', JSON.stringify(manager), 'error:', JSON.stringify(mgrErr));
 
-  if (manager?.role === 'regional_manager') { console.log('[resolveRole] → regional'); return 'regional'; }
+  // Owners use the same app as regional managers, with owner-only extras.
+  if (manager?.role === 'owner' || manager?.role === 'regional_manager') { console.log('[resolveRole] → regional'); return 'regional'; }
   if (manager?.role === 'location_manager') { console.log('[resolveRole] → manager');  return 'manager';  }
 
   const { data: staff, error: staffErr } = await supabase

@@ -108,6 +108,11 @@ export default function RegionalTeam() {
   const [locationOptions, setLocationOptions] = useState<string[]>([ALL]);
   const [locationList, setLocationList]       = useState<LocationOption[]>([]);
   const [orgId, setOrgId]                     = useState<string | null>(null);
+  // Owner only: regional managers and the stores each one looks after.
+  const [isOwner, setIsOwner]                 = useState(false);
+  const [regionals, setRegionals]             = useState<Array<{ id: string; name: string; email: string; inviteSentAt: string | null; locationIds: string[] }>>([]);
+  const [savingAssign, setSavingAssign]       = useState<string | null>(null);
+  const [inviteRole, setInviteRole]           = useState<'location_manager' | 'regional_manager'>('location_manager');
   const [selectedLocation, setSelectedLocation] = useState(ALL);
   const [search, setSearch]                   = useState('');
   const [loading, setLoading]                 = useState(true);
@@ -149,15 +154,34 @@ export default function RegionalTeam() {
         supabase.from('locations').select('id, name, organisation_id').order('name'),
         supabase.from('tip_allocations').select('staff_id, calculated_amount').not('paid_at', 'is', null),
         supabase.from('managers').select('id, name, email, role, location_id, invite_sent_at').eq('role', 'location_manager'),
-        supabase.from('managers').select('organisation_id').eq('email', userEmail).maybeSingle(),
+        supabase.from('managers').select('organisation_id, role').ilike('email', userEmail),
       ]);
 
       const staff  = staffRes.data  ?? [];
       const locs   = locsRes.data   ?? [];
       const allocs = allocRes.data  ?? [];
       const mgrs   = managerRes.data ?? [];
-      const myOrg  = myManagerRes.data?.organisation_id ?? null;
+      const myRows = myManagerRes.data ?? [];
+      const ownerRow = myRows.find((m) => m.role === 'owner');
+      const myOrg  = ownerRow?.organisation_id ?? myRows[0]?.organisation_id ?? null;
       setOrgId(myOrg);
+      setIsOwner(!!ownerRow);
+
+      // The owner sees their regional managers and their store assignments.
+      if (ownerRow && myOrg) {
+        const [regRes, assignRes] = await Promise.all([
+          supabase.from('managers').select('id, name, email, invite_sent_at')
+            .eq('role', 'regional_manager').eq('organisation_id', myOrg).order('name'),
+          supabase.from('regional_locations').select('manager_id, location_id'),
+        ]);
+        const assigns = assignRes.data ?? [];
+        setRegionals((regRes.data ?? []).map((r) => ({
+          id: r.id, name: r.name, email: r.email, inviteSentAt: r.invite_sent_at,
+          locationIds: assigns.filter((a) => a.manager_id === r.id).map((a) => a.location_id),
+        })));
+      } else {
+        setRegionals([]);
+      }
 
       const earningsByStaff: Record<string, number> = {};
       for (const alloc of allocs) {
@@ -211,8 +235,8 @@ export default function RegionalTeam() {
       const { error, note } = await callInviteFunction({
         name: inviteName.trim(),
         email: inviteEmail.trim().toLowerCase(),
-        role: 'location_manager',
-        location_id: inviteLocId || null,
+        role: inviteRole,
+        location_id: inviteRole === 'regional_manager' ? null : (inviteLocId || null),
         organisation_id: orgId,
       });
 
@@ -224,6 +248,25 @@ export default function RegionalTeam() {
       showToast(note ? `${inviteEmail.trim()} is already registered.` : `Invite sent to ${inviteEmail.trim()}.`);
     } finally {
       setInviting(false);
+    }
+  }
+
+  // Owner: switch a store on or off for a regional manager.
+  async function toggleAssignment(managerId: string, locationId: string, assigned: boolean) {
+    setSavingAssign(`${managerId}:${locationId}`);
+    try {
+      const { error } = assigned
+        ? await supabase.from('regional_locations').delete().eq('manager_id', managerId).eq('location_id', locationId)
+        : await supabase.from('regional_locations').insert({ manager_id: managerId, location_id: locationId });
+      if (error) throw error;
+      setRegionals((prev) => prev.map((r) => r.id !== managerId ? r : {
+        ...r,
+        locationIds: assigned ? r.locationIds.filter((id) => id !== locationId) : [...r.locationIds, locationId],
+      }));
+    } catch (err) {
+      showToast(`Could not save: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      setSavingAssign(null);
     }
   }
 
@@ -283,9 +326,11 @@ export default function RegionalTeam() {
       <Pressable style={styles.modalBackdrop} onPress={() => { setModalVisible(false); setInviteError(''); }} />
       <View style={styles.modalSheet}>
         <View style={styles.modalHandle} />
-        <Text style={styles.modalTitle}>Invite Location Manager</Text>
+        <Text style={styles.modalTitle}>{inviteRole === 'regional_manager' ? 'Invite Regional Manager' : 'Invite Location Manager'}</Text>
         <Text style={styles.modalSubtitle}>
-          They'll receive an invite email and be routed to the Manager portal on first login.
+          {inviteRole === 'regional_manager'
+            ? "They'll receive an invite email. Then choose which stores they look after under Regional Managers."
+            : "They'll receive an invite email and be routed to the Manager portal on first login."}
         </Text>
 
         <View style={styles.modalForm}>
@@ -300,7 +345,7 @@ export default function RegionalTeam() {
               placeholder="e.g. alex@canteen.ca" placeholderTextColor="#3d4f47"
               autoCapitalize="none" keyboardType="email-address" />
           </View>
-          <View style={styles.fieldWrap}>
+          {inviteRole === 'location_manager' && <View style={styles.fieldWrap}>
             <Text style={styles.fieldLabel}>LOCATION (OPTIONAL)</Text>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.locChipRow}>
               {locationList.map(loc => (
@@ -313,7 +358,7 @@ export default function RegionalTeam() {
                 </Pressable>
               ))}
             </ScrollView>
-          </View>
+          </View>}
         </View>
 
         {inviteError ? (
@@ -375,7 +420,7 @@ export default function RegionalTeam() {
         </View>
 
         {/* Location filter chips */}
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={styles.filterRow}>
           {locationOptions.map(loc => (
             <Pressable key={loc} style={[styles.chip, selectedLocation === loc && styles.chipActive]}
               onPress={() => setSelectedLocation(loc)}>
@@ -387,9 +432,15 @@ export default function RegionalTeam() {
         {/* Invite Manager button */}
         <View style={styles.inviteRow}>
           <Pressable style={({ pressed }) => [styles.inviteBtn, pressed && styles.inviteBtnPressed]}
-            onPress={() => { setInviteError(''); setModalVisible(true); }}>
+            onPress={() => { setInviteError(''); setInviteRole('location_manager'); setModalVisible(true); }}>
             <Text style={styles.inviteBtnText}>+ Invite Manager</Text>
           </Pressable>
+          {isOwner && (
+            <Pressable style={({ pressed }) => [styles.inviteBtn, { marginTop: 8 }, pressed && styles.inviteBtnPressed]}
+              onPress={() => { setInviteError(''); setInviteRole('regional_manager'); setModalVisible(true); }}>
+              <Text style={styles.inviteBtnText}>+ Invite Regional Manager</Text>
+            </Pressable>
+          )}
         </View>
 
         {loading ? (
@@ -399,6 +450,56 @@ export default function RegionalTeam() {
         ) : (
           <ScrollView style={styles.scroll} contentContainerStyle={styles.content}
             showsVerticalScrollIndicator={false}>
+
+            {/* Regional Managers (owner only): which stores each one looks after */}
+            {isOwner && (
+              <View style={styles.locationGroup}>
+                <View style={styles.sectionHeadRow}>
+                  <Text style={styles.locationLabel}>Regional Managers</Text>
+                  <View style={[styles.countBadge, { backgroundColor: BLUE_DIM, borderColor: BLUE_BORDER }]}>
+                    <Text style={styles.countText}>{regionals.length}</Text>
+                  </View>
+                </View>
+                <View style={styles.staffCard}>
+                  {regionals.length === 0 && (
+                    <View style={styles.staffRow}>
+                      <Text style={styles.staffRole}>No regional managers yet. Use "+ Invite Regional Manager" above.</Text>
+                    </View>
+                  )}
+                  {regionals.map((r, index) => (
+                    <View key={r.id} style={[styles.staffRow, { flexDirection: 'column', alignItems: 'stretch', gap: 8 }, index < regionals.length - 1 && styles.rowBorder]}>
+                      <View style={styles.staffLeft}>
+                        <View style={[styles.avatar, { backgroundColor: BLUE_DIM }]}>
+                          <Text style={[styles.avatarText, { color: BLUE }]}>{r.name[0]}</Text>
+                        </View>
+                        <View style={styles.staffInfo}>
+                          <Text style={styles.staffName}>{r.name}</Text>
+                          <Text style={styles.staffRole}>{r.email}</Text>
+                        </View>
+                      </View>
+                      <Text style={styles.staffRole}>
+                        {r.locationIds.length === 0
+                          ? 'Stores: none chosen yet, so they see every store. Tap stores to limit them.'
+                          : 'Stores they look after (tap to switch on or off):'}
+                      </Text>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                        {locationList.map((loc) => {
+                          const on = r.locationIds.includes(loc.id);
+                          const busy = savingAssign === `${r.id}:${loc.id}`;
+                          return (
+                            <Pressable key={loc.id} disabled={busy}
+                              style={[styles.chip, on && styles.chipActive, busy && styles.btnDisabled]}
+                              onPress={() => toggleAssignment(r.id, loc.id, on)}>
+                              <Text style={[styles.chipText, on && styles.chipTextActive]}>{on ? '✓ ' : ''}{loc.name}</Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              </View>
+            )}
 
             {/* Location Managers section */}
             {managers.length > 0 && (
@@ -534,7 +635,7 @@ const styles = StyleSheet.create({
   inviteBtnText: { fontSize: 14, fontWeight: '700', color: AMBER },
   searchWrap: { paddingHorizontal: 20, paddingTop: 12, paddingBottom: 4 },
   searchInput: { backgroundColor: CARD, borderWidth: 1, borderColor: BORDER, borderRadius: 12, paddingVertical: 12, paddingHorizontal: 16, fontSize: 15, color: WHITE },
-  filterRow: { paddingHorizontal: 20, paddingVertical: 10, gap: 8 },
+  filterRow: { paddingHorizontal: 20, paddingVertical: 10, gap: 8, alignItems: 'center' },
   chip: { paddingHorizontal: 14, paddingVertical: 7, borderRadius: 20, backgroundColor: CARD, borderWidth: 1, borderColor: BORDER },
   chipActive: { backgroundColor: BLUE_DIM, borderColor: BLUE_BORDER },
   chipText: { fontSize: 13, fontWeight: '600', color: MUTED },
