@@ -77,10 +77,12 @@ async function loadRequestTarget(admin: any, id: string): Promise<Target> {
 async function loadAllocationTarget(admin: any, id: string): Promise<Target> {
   const { data: a, error } = await admin
     .from('tip_allocations')
-    .select('id, staff_id, shift_id, calculated_amount, eft_ref, paid_at')
+    .select('id, staff_id, shift_id, calculated_amount, eft_ref, paid_at, approval_status')
     .eq('id', id)
     .single();
   if (error || !a) throw new Error('Tip allocation not found');
+  if (!a.paid_at && a.approval_status === 'pending') throw new Error('This payout is waiting for approval');
+  if (!a.paid_at && a.approval_status === 'declined') throw new Error('This payout was declined and will not be paid');
   const { data: shift } = await admin
     .from('shifts').select('location_id').eq('id', a.shift_id).single();
   if (!shift) throw new Error('Shift not found for this allocation');

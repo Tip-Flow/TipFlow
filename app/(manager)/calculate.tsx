@@ -291,6 +291,11 @@ export default function CalculateScreen() {
   const [housePoolAllocations, setHousePoolAllocations] = useState<HousePoolAllocation[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [reportCheck, setReportCheck] = useState<ReportCheck | null>(null);
+  // The confirmed report's figures per person, to spot anything typed over.
+  const [reportValues, setReportValues] = useState<Record<string, { salesCents: number; tipsCents: number }>>({});
+  // Changes made by hand: held for the owner/regional manager's approval.
+  const [approvalFlags, setApprovalFlags] = useState<Record<string, { name: string; changes: string[] }> | null>(null);
+  const [approvalReason, setApprovalReason] = useState('');
   // Every staff member at the location (any role), for bar crews.
   const [directory, setDirectory] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [barPots, setBarPots] = useState<BarPot[]>([]);
@@ -640,6 +645,7 @@ export default function CalculateScreen() {
         })),
       );
       setReportCheck(null);
+      setReportValues({});
       setBarPots([]);
       setBarHours({});
       setBarResult(null);
@@ -818,6 +824,7 @@ export default function CalculateScreen() {
           console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
         }
       }
+      setReportValues(reportMap);
       const reportStaffCount = Object.keys(reportMap).length;
       const reportLines = Object.entries(reportMap).map(([staffId, r]) => ({ staffId, tipsCents: r.tipsCents }));
       setReportCheck(
@@ -1158,7 +1165,56 @@ export default function CalculateScreen() {
   }
 
   // ── Save ──────────────────────────────────────────────────────────────────
-  async function handleSaveAndPayout() {
+  // ── What was changed by hand? ────────────────────────────────────────────
+  // Figures from the confirmed report and hours from Push are the official
+  // numbers. Anything typed over or added by hand is held for approval.
+  function computeApprovalFlags(): Record<string, { name: string; changes: string[] }> {
+    const flags: Record<string, { name: string; changes: string[] }> = {};
+    const add = (id: string, name: string, change: string) => {
+      (flags[id] ??= { name, changes: [] }).changes.push(change);
+    };
+    const money = (c: number) => `$${centsToDisplay(c)}`;
+    if (!summary || !barResult || !housePoolAllocations) return flags;
+
+    for (const s of summary.perServerBreakdown) {
+      const rv = reportValues[s.id];
+      if (!reportCheck) {
+        add(s.id, s.name, 'Sales and tips typed in (no confirmed end-of-night report)');
+      } else if (!rv) {
+        add(s.id, s.name, `Not on the end-of-night report; added by hand (sales ${money(s.sales)}, tips ${money(s.tipsEarned)})`);
+      } else {
+        if (rv.salesCents !== s.sales) add(s.id, s.name, `Sales changed from ${money(rv.salesCents)} to ${money(s.sales)}`);
+        if (rv.tipsCents !== s.tipsEarned) add(s.id, s.name, `Tips changed from ${money(rv.tipsCents)} to ${money(s.tipsEarned)}`);
+      }
+    }
+    // Anyone paid by hours whose hours didn't come from Push.
+    const hourShares = [
+      ...housePoolAllocations,
+      ...barResult.tipOutShares,
+      ...barResult.kitchenShares,
+      ...barResult.pots.flatMap((p) => p.shares),
+    ];
+    const seen = new Set<string>();
+    for (const a of hourShares) {
+      if (seen.has(a.staffId) || a.calculatedAmount <= 0 || a.hoursWorked <= 0) continue;
+      seen.add(a.staffId);
+      if (!pushFilledIds.has(a.staffId)) add(a.staffId, a.name, `Hours typed in, not from Push (${a.hoursWorked}h)`);
+    }
+    return flags;
+  }
+
+  // Save & Pay Out: if anything was changed by hand, ask why first.
+  function handleSavePress() {
+    const flags = computeApprovalFlags();
+    if (Object.keys(flags).length === 0) {
+      handleSaveAndPayout(null);
+      return;
+    }
+    setApprovalReason('');
+    setApprovalFlags(flags);
+  }
+
+  async function handleSaveAndPayout(held: { flags: Record<string, { name: string; changes: string[] }>; reason: string } | null) {
     if (!summary || !housePoolAllocations || !barResult || !locationId) return;
 
     // Support staff who earned tips on their own report account (e.g. the bar
@@ -1264,6 +1320,10 @@ export default function CalculateScreen() {
       return buildPeople()
         .map((p) => {
           const total = p.lines.reduce((t, l) => t + l.cents, 0);
+          const flag = held?.flags[p.staffId];
+          const approval = flag
+            ? { approval_status: 'pending', approval_note: `${flag.changes.join('; ')}. Reason: ${held!.reason}` }
+            : {};
           const breakdown = {
             role: p.role,
             hours: p.hours,
@@ -1271,6 +1331,7 @@ export default function CalculateScreen() {
             lines: p.lines,
             total_cents: total,
             rules: rulesInfo,
+            ...(flag ? { held_for_approval: flag.changes, reason: held!.reason } : {}),
           };
           if (p.server) {
             const s = p.server;
@@ -1286,6 +1347,7 @@ export default function CalculateScreen() {
               tips_kept: s.tipsKept,
               calculated_amount: total,
               breakdown,
+              ...approval,
             };
           }
           return {
@@ -1295,6 +1357,7 @@ export default function CalculateScreen() {
             role_weight: 0,
             calculated_amount: total,
             breakdown,
+            ...approval,
           };
         })
         .filter((row: any) => row.role_weight === 1.0 || row.calculated_amount !== 0);
@@ -1421,6 +1484,7 @@ export default function CalculateScreen() {
       setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
       setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
       setReportCheck(null);
+      setReportValues({});
       if (locationId) fetchActiveShifts(locationId);
 
       // Banner works on both mobile and web; Alert.alert on web maps to
@@ -1507,7 +1571,7 @@ export default function CalculateScreen() {
               value={s.hoursWorked}
               onChangeText={(t) => updateServer(s.id, 'hoursWorked', t)}
               keyboardType="decimal-pad"
-              editable={s.included && !hoursLocked}
+              editable={s.included && !(hoursLocked && pushFilledIds.has(s.id))}
             />
             {pushFilledIds.has(s.id) && (
               <Text style={styles.pushBadgeSmall}>Push</Text>
@@ -1621,7 +1685,7 @@ export default function CalculateScreen() {
                 <Text style={styles.fieldLabel}>Hours from Push</Text>
                 <Text style={[styles.staffRole, { color: hoursLocked ? MUTED : AMBER }]}>
                   {hoursLocked
-                    ? `${pushInfo!.count} staff, ${Math.round(pushInfo!.totalHours * 10) / 10}h${pushInfo!.syncedAt ? ` · updated ${new Date(pushInfo!.syncedAt).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''} · Wrong punch? Fix it in Push, then refresh.`
+                    ? `${pushInfo!.count} staff, ${Math.round(pushInfo!.totalHours * 10) / 10}h${pushInfo!.syncedAt ? ` · updated ${new Date(pushInfo!.syncedAt).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''} · Wrong punch? Fix it in Push, then refresh. Anyone not in Push can be typed in and goes to the regional manager for approval.`
                     : 'No Push hours for this date yet. Hours you type will be checked.'}
                 </Text>
               </View>
@@ -1731,7 +1795,7 @@ export default function CalculateScreen() {
                         value={s.hoursWorked}
                         onChangeText={(t) => updateServer(s.id, 'hoursWorked', t)}
                         keyboardType="decimal-pad"
-                        editable={!hoursLocked}
+                        editable={!(hoursLocked && pushFilledIds.has(s.id))}
                       />
                     </View>
                   </View>
@@ -1784,7 +1848,7 @@ export default function CalculateScreen() {
                       value={barHours[id] ?? ''}
                       onChangeText={(t) => updateBarHours(id, t)}
                       keyboardType="decimal-pad"
-                      editable={!hoursLocked}
+                      editable={!(hoursLocked && pushFilledIds.has(id))}
                     />
                   </View>
                 );
@@ -1826,7 +1890,7 @@ export default function CalculateScreen() {
                   value={s.hoursWorked}
                   onChangeText={(t) => updateSupportHours(s.id, t)}
                   keyboardType="decimal-pad"
-                  editable={s.included && !hoursLocked}
+                  editable={s.included && !(hoursLocked && pushFilledIds.has(s.id))}
                 />
                 <Switch
                   value={s.included}
@@ -2031,7 +2095,7 @@ export default function CalculateScreen() {
 
       <Pressable
         style={[styles.payoutBtn, saving && styles.payoutBtnDisabled]}
-        onPress={handleSaveAndPayout}
+        onPress={handleSavePress}
         disabled={saving}>
         {saving ? (
           <ActivityIndicator color="#09100e" />
@@ -2086,6 +2150,62 @@ export default function CalculateScreen() {
       </KeyboardAvoidingView>
 
       {/* ── New Shift Modal ─────────────────────────────────────────────────── */}
+      {/* Changes made by hand: say why; those payouts wait for approval */}
+      <Modal
+        visible={!!approvalFlags}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setApprovalFlags(null)}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.7)', justifyContent: 'center', alignItems: 'center', padding: 20 }}>
+          <View style={{ backgroundColor: CARD, borderColor: BORDER, borderWidth: 1, borderRadius: 18, padding: 20, width: '100%', maxWidth: 560, maxHeight: '90%', gap: 12 }}>
+            <Text style={styles.modalTitle}>Changes need approval</Text>
+            <Text style={[styles.staffRole, { lineHeight: 19 }]}>
+              These were changed or added by hand, so their payouts wait for your regional manager's approval.
+              Everyone else is paid as normal.
+            </Text>
+            <ScrollView style={{ maxHeight: 260 }} contentContainerStyle={{ gap: 10 }}>
+              {Object.entries(approvalFlags ?? {}).map(([id, f]) => (
+                <View key={id} style={{ gap: 2 }}>
+                  <Text style={styles.staffName}>{f.name}</Text>
+                  {f.changes.map((c, i) => (
+                    <Text key={i} style={[styles.staffRole, { color: AMBER }]}>• {c}</Text>
+                  ))}
+                </View>
+              ))}
+            </ScrollView>
+            <Text style={styles.fieldLabel}>Why? (your regional manager sees this)</Text>
+            <TextInput
+              style={[styles.textInput, { textAlign: 'left', borderColor: BORDER, borderWidth: 1, borderRadius: 10, padding: 10, minHeight: 70 }]}
+              value={approvalReason}
+              onChangeText={setApprovalReason}
+              placeholder="e.g. Ainsley's sales were rung in on Aine's account"
+              placeholderTextColor={MUTED}
+              multiline
+            />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <Pressable
+                style={{ flex: 1, borderColor: BLUE, borderWidth: 1, borderRadius: 10, paddingVertical: 12, alignItems: 'center' }}
+                onPress={() => setApprovalFlags(null)}
+              >
+                <Text style={{ color: BLUE, fontWeight: '700' }}>Go back</Text>
+              </Pressable>
+              <Pressable
+                style={{ flex: 1, backgroundColor: approvalReason.trim().length >= 5 ? BLUE : BORDER, borderRadius: 10, paddingVertical: 12, alignItems: 'center' }}
+                disabled={approvalReason.trim().length < 5}
+                onPress={() => {
+                  const flags = approvalFlags ?? {};
+                  setApprovalFlags(null);
+                  handleSaveAndPayout({ flags, reason: approvalReason.trim() });
+                }}
+              >
+                <Text style={{ color: '#ffffff', fontWeight: '800' }}>Save, hold these for approval</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
       <Modal
         visible={modalVisible}
         animationType="slide"

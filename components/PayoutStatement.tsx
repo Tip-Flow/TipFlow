@@ -19,6 +19,8 @@ export type Breakdown = {
   lines?: StatementLine[];
   total_cents?: number;
   rules?: string;
+  held_for_approval?: string[]; // changes made by hand
+  reason?: string;              // the GM's reason
 };
 
 export type Statement = {
@@ -72,6 +74,14 @@ export function PayoutStatement({ statement, onClose }: { statement: Statement |
               <Text style={s.note}>
                 This shift was saved before Mise kept a statement for each person, so only the total is known.
               </Text>
+            )}
+
+            {!!st?.breakdown?.held_for_approval?.length && (
+              <View style={{ borderColor: AMBER, borderWidth: 1, borderRadius: 10, padding: 10, gap: 4 }}>
+                <Text style={[s.note, { fontWeight: '800' }]}>Changed by hand, so it needs approval:</Text>
+                {st.breakdown.held_for_approval.map((c, i) => <Text key={i} style={s.note}>• {c}</Text>)}
+                {!!st.breakdown.reason && <Text style={s.note}>Reason: {st.breakdown.reason}</Text>}
+              </View>
             )}
 
             {lines.map((l, i) => (

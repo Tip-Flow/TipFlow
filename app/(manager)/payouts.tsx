@@ -41,7 +41,23 @@ type StaffChip = {
   calculated_amount: number;
   breakdown: Breakdown | null;
   paid: boolean;
+  approval: string | null; // 'pending' (held for approval), 'approved', 'declined'
 };
+
+function approvalTag(c: { approval: string | null; paid: boolean }): string {
+  if (c.paid) return ' ✓ sent';
+  if (c.approval === 'pending') return ' ⏳ waiting for approval';
+  if (c.approval === 'declined') return ' ✕ declined';
+  if (c.approval === 'approved') return ' ✓ approved';
+  return '';
+}
+
+// What a history line really is: sent, declined, or not sent (e.g. under the fee).
+function historyStatus(item: { paid_at: string | null; approval_status: string | null }) {
+  if (item.paid_at) return { label: 'Sent', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
+  if (item.approval_status === 'declined') return { label: 'Declined', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' };
+  return { label: 'Not sent', color: AMBER, bg: 'rgba(245,158,11,0.15)' };
+}
 
 type PendingShift = {
   id: string;
@@ -80,6 +96,7 @@ type HistoryAllocation = {
   payout_method: string | null;
   calculated_amount: number;
   paid_at: string | null;
+  approval_status: string | null;
   breakdown: Breakdown | null;
 };
 
@@ -135,7 +152,7 @@ function payoutMethodEmoji(method: string | null): string {
 function PayButton({ shift, busy, onPay, onResume }: {
   shift: PendingShift; busy: boolean; onPay: () => void; onResume: () => void;
 }) {
-  const payable = shift.allocations.filter((c) => c.calculated_amount > EFT_FEE_CENTS);
+  const payable = shift.allocations.filter((c) => c.calculated_amount > EFT_FEE_CENTS && c.approval !== 'declined');
   const sent = payable.filter((c) => c.paid).length;
   if (shift.status === 'paying') {
     const running = isRunning(shift);
@@ -209,7 +226,7 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
+            'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, approval_status, staff_members(name, payout_method))'
           )
           .in('status', ['calculated', 'pending', 'paying'])
           .match(activeLocationColumnMatch())
@@ -217,7 +234,7 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
+            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, approval_status, staff_members(name, payout_method))'
           )
           .eq('status', 'paid')
           .match(activeLocationColumnMatch())
@@ -241,7 +258,10 @@ export default function PayoutsScreen() {
         id: shift.id,
         name: shift.name,
         date: shift.date,
-        total_tips: shift.total_tips,
+        // Declined payouts are never sent, so they don't count in the total.
+        total_tips: shift.total_tips - (shift.tip_allocations ?? [])
+          .filter((a: any) => a.approval_status === 'declined')
+          .reduce((t: number, a: any) => t + Number(a.calculated_amount ?? 0), 0),
         location_id: shift.locations?.id ?? '',
         location_name: shift.locations?.name ?? '',
         status: shift.status ?? 'calculated',
@@ -255,6 +275,7 @@ export default function PayoutsScreen() {
           calculated_amount: a.calculated_amount,
           breakdown: (a.breakdown ?? null) as Breakdown | null,
           paid: !!a.paid_at,
+          approval: a.approval_status ?? null,
         })).sort((x: StaffChip, y: StaffChip) => x.staff_name.localeCompare(y.staff_name, undefined, { sensitivity: 'base' })),
       }));
 
@@ -269,6 +290,7 @@ export default function PayoutsScreen() {
             payout_method: a.staff_members?.payout_method ?? null,
             calculated_amount: a.calculated_amount,
             paid_at: a.paid_at,
+            approval_status: a.approval_status ?? null,
             breakdown: (a.breakdown ?? null) as Breakdown | null,
           });
         }
@@ -441,7 +463,7 @@ export default function PayoutsScreen() {
                     })}
                   >
                     <Text style={styles.tableStaffRow}>
-                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}{chip.paid ? ' ✓ sent' : ''} ›
+                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}{approvalTag(chip)} ›
                     </Text>
                   </Pressable>
                 ))}
@@ -483,7 +505,7 @@ export default function PayoutsScreen() {
                   >
                     <Text style={styles.chipEmoji}>{payoutMethodEmoji(chip.payout_method)}</Text>
                     <Text style={styles.chipName}>{chip.staff_name}</Text>
-                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}{chip.paid ? ' ✓' : ''}</Text>
+                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}{approvalTag(chip)}</Text>
                   </Pressable>
                 ))}
               </View>
@@ -602,7 +624,7 @@ export default function PayoutsScreen() {
               key={item.id}
               onPress={() => setStatement({
                 staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
-                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: true,
+                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: !!item.paid_at,
               })}
               style={[styles.tableRow, index < history.length - 1 && styles.tableRowBorder]}>
               <Text style={[styles.tableShiftName, { flex: 2 }]}>{item.staff_name} ›</Text>
@@ -610,8 +632,8 @@ export default function PayoutsScreen() {
               <Text style={styles.tableCell}>{formatDate(item.shift_date)}</Text>
               <Text style={styles.tableCell}>{payoutMethodLabel(item.payout_method)}</Text>
               <Text style={styles.tableTotalAmount}>{formatCents(item.calculated_amount)}</Text>
-              <View style={[styles.sentBadge, { width: 68 }]}>
-                <Text style={styles.sentText}>Sent</Text>
+              <View style={[styles.sentBadge, { width: 78, backgroundColor: historyStatus(item).bg }]}>
+                <Text style={[styles.sentText, { color: historyStatus(item).color }]}>{historyStatus(item).label}</Text>
               </View>
             </Pressable>
           ))}
@@ -623,7 +645,7 @@ export default function PayoutsScreen() {
               key={item.id}
               onPress={() => setStatement({
                 staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
-                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: true,
+                amountCents: item.calculated_amount, breakdown: item.breakdown, paid: !!item.paid_at,
               })}
               style={[
                 styles.historyRow,
@@ -638,8 +660,8 @@ export default function PayoutsScreen() {
               </View>
               <View style={styles.historyRight}>
                 <Text style={styles.historyAmount}>{formatCents(item.calculated_amount)}</Text>
-                <View style={styles.sentBadge}>
-                  <Text style={styles.sentText}>Sent</Text>
+                <View style={[styles.sentBadge, { backgroundColor: historyStatus(item).bg }]}>
+                  <Text style={[styles.sentText, { color: historyStatus(item).color }]}>{historyStatus(item).label}</Text>
                 </View>
               </View>
             </Pressable>

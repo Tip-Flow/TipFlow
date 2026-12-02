@@ -75,18 +75,21 @@ Deno.serve(async (req: Request) => {
 
     const { data: allocs, error: allocErr } = await admin
       .from('tip_allocations')
-      .select('id, staff_id, calculated_amount, paid_at, eft_ref, staff_members(name)')
+      .select('id, staff_id, calculated_amount, paid_at, eft_ref, approval_status, staff_members(name)')
       .eq('shift_id', shiftId);
     if (allocErr) throw new Error(`payouts lookup failed: ${allocErr.message}`);
 
-    const payable = (allocs ?? []).filter((a) => Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS);
-    const todo = payable.filter((a) => !a.paid_at);
+    // Declined payouts are never paid; ones waiting for approval wait.
+    const payable = (allocs ?? []).filter((a) =>
+      Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS && a.approval_status !== 'declined');
+    const todo = payable.filter((a) => !a.paid_at && a.approval_status !== 'pending');
+    const waiting = payable.filter((a) => !a.paid_at && a.approval_status === 'pending').length;
 
     await admin.from('shifts')
       .update({
         status: 'paying',
         payout_started_at: new Date().toISOString(),
-        payout_note: `Paying ${todo.length} of ${payable.length}…`,
+        payout_note: `Paying ${todo.length} of ${payable.length}…${waiting ? ` (${waiting} waiting for approval)` : ''}`,
       })
       .eq('id', shiftId);
     console.log('[pay-shift] start | shift', shiftId, '| to pay', todo.length, 'of', payable.length);
@@ -131,10 +134,12 @@ Deno.serve(async (req: Request) => {
       // Where did we get to? Read it back from the database, not from memory.
       const { data: after } = await admin
         .from('tip_allocations')
-        .select('calculated_amount, paid_at')
+        .select('calculated_amount, paid_at, approval_status')
         .eq('shift_id', shiftId);
-      const pay = (after ?? []).filter((a) => Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS);
+      const pay = (after ?? []).filter((a) =>
+        Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS && a.approval_status !== 'declined');
       const paid = pay.filter((a) => a.paid_at).length;
+      const held = pay.filter((a) => !a.paid_at && a.approval_status === 'pending').length;
 
       if (paid === pay.length) {
         await admin.from('shifts').update({ status: 'paid', payout_note: null }).eq('id', shiftId);
@@ -143,7 +148,9 @@ Deno.serve(async (req: Request) => {
         const left = pay.length - paid;
         const note = problems.length
           ? `${paid} of ${pay.length} sent. Needs attention: ${problems.join(' · ')}`
-          : `${paid} of ${pay.length} sent. ${left} left: press Resume to finish.`;
+          : held === left
+            ? `${paid} of ${pay.length} sent. ${held} waiting for the regional manager's approval; press Resume once approved.`
+            : `${paid} of ${pay.length} sent. ${left} left: press Resume to finish.`;
         await admin.from('shifts').update({ status: 'paying', payout_note: note.slice(0, 1000) }).eq('id', shiftId);
         console.log('[pay-shift] STOPPED | shift', shiftId, '| paid', paid, 'of', pay.length);
       }

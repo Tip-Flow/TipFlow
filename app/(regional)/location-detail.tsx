@@ -12,6 +12,7 @@ import { useLocalSearchParams, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { TipRulesEditor } from '../../components/TipRulesEditor';
 import { setActiveLocation } from '../../lib/activeLocation';
+import { ApprovalsPanel } from '../../components/ApprovalsPanel';
 import { useFocusEffect } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
@@ -277,6 +278,11 @@ export default function LocationDetail() {
           >
             <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: 15 }}>Open as manager →</Text>
           </Pressable>
+        </View>
+
+        {/* Payouts a GM changed by hand, waiting for the owner/regional manager */}
+        <View style={styles.section}>
+          <ApprovalsPanel locationId={locationId ?? null} />
         </View>
 
         {/* KPI cards */}
