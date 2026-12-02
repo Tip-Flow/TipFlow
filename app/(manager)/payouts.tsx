@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Animated,
@@ -39,6 +39,7 @@ type StaffChip = {
   payout_method: string | null;
   calculated_amount: number;
   breakdown: Breakdown | null;
+  paid: boolean;
 };
 
 type PendingShift = {
@@ -49,7 +50,26 @@ type PendingShift = {
   location_id: string;
   location_name: string;
   allocations: StaffChip[];
+  status: string;              // 'calculated', or 'paying' while the server pays it
+  payout_note: string | null;  // progress, or what needs attention
+  payout_started_at: string | null;
 };
+
+// A payout started in the last few minutes is still running on the server.
+const PAYING_WINDOW_MS = 3 * 60 * 1000;
+function isRunning(shift: PendingShift): boolean {
+  return shift.status === 'paying' && !!shift.payout_started_at &&
+    Date.now() - new Date(shift.payout_started_at).getTime() < PAYING_WINDOW_MS &&
+    (shift.payout_note ?? '').startsWith('Paying');
+}
+
+async function fnErrorMessage(err: unknown, fallback: string): Promise<string> {
+  try {
+    const ctx = await (err as { context?: Response }).context?.json();
+    if (ctx?.error) return ctx.error;
+  } catch { /* keep fallback */ }
+  return fallback;
+}
 
 type HistoryAllocation = {
   id: string;
@@ -110,6 +130,35 @@ function payoutMethodEmoji(method: string | null): string {
   }
 }
 
+// Pay via EFT, or the progress of a payout running on the server.
+function PayButton({ shift, busy, onPay, onResume }: {
+  shift: PendingShift; busy: boolean; onPay: () => void; onResume: () => void;
+}) {
+  const payable = shift.allocations.filter((c) => c.calculated_amount > EFT_FEE_CENTS);
+  const sent = payable.filter((c) => c.paid).length;
+  if (shift.status === 'paying') {
+    const running = isRunning(shift);
+    return (
+      <View style={{ gap: 6 }}>
+        <Text style={[styles.tableMoreStaff, { color: running ? BLUE : AMBER }]}>
+          {running ? `Paying… ${sent} of ${payable.length} sent` : (shift.payout_note ?? `${sent} of ${payable.length} sent`)}
+        </Text>
+        {!running && (
+          <Pressable style={[styles.payBtn, busy && styles.payBtnDisabled]} disabled={busy} onPress={onResume}>
+            {busy ? <ActivityIndicator size="small" color={BG} /> : <Text style={styles.payBtnText}>Resume payout</Text>}
+          </Pressable>
+        )}
+        {running && <ActivityIndicator size="small" color={BLUE} />}
+      </View>
+    );
+  }
+  return (
+    <Pressable style={[styles.payBtn, busy && styles.payBtnDisabled]} disabled={busy} onPress={onPay}>
+      {busy ? <ActivityIndicator size="small" color={BG} /> : <Text style={styles.payBtnText}>Pay via EFT</Text>}
+    </Pressable>
+  );
+}
+
 export default function PayoutsScreen() {
   const isDesktop = useIsDesktop();
   const [pendingShifts, setPendingShifts] = useState<PendingShift[]>([]);
@@ -139,8 +188,8 @@ export default function PayoutsScreen() {
     ]).start(() => setShowBanner(false));
   }
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (quiet = false) => {
+    if (!quiet) setLoading(true);
     try {
       // Diagnostic: confirm auth identity and manager row
       const { data: { user } } = await supabase.auth.getUser();
@@ -159,9 +208,9 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, total_tips, locations(id, name), tip_allocations(id, staff_id, calculated_amount, breakdown, staff_members(name, payout_method))'
+            'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
           )
-          .in('status', ['calculated', 'pending'])
+          .in('status', ['calculated', 'pending', 'paying'])
           .order('date', { ascending: false }),
         supabase
           .from('shifts')
@@ -191,6 +240,9 @@ export default function PayoutsScreen() {
         total_tips: shift.total_tips,
         location_id: shift.locations?.id ?? '',
         location_name: shift.locations?.name ?? '',
+        status: shift.status ?? 'calculated',
+        payout_note: shift.payout_note ?? null,
+        payout_started_at: shift.payout_started_at ?? null,
         allocations: (shift.tip_allocations ?? []).map((a: any) => ({
           id: a.id,
           staff_id: a.staff_id ?? '',
@@ -198,6 +250,7 @@ export default function PayoutsScreen() {
           payout_method: a.staff_members?.payout_method ?? null,
           calculated_amount: a.calculated_amount,
           breakdown: (a.breakdown ?? null) as Breakdown | null,
+          paid: !!a.paid_at,
         })).sort((x: StaffChip, y: StaffChip) => x.staff_name.localeCompare(y.staff_name, undefined, { sensitivity: 'base' })),
       }));
 
@@ -251,46 +304,41 @@ export default function PayoutsScreen() {
     setConfirmShift(shift);
   }
 
-  async function handleConfirmPayout() {
-    const shift = confirmShift;
-    if (!shift) return;
-    setConfirmShift(null);
+  // The whole shift is paid on the server (pay-shift), so leaving this page
+  // doesn't stop it. Pressing it again (Resume) safely finishes what's left.
+  async function startShiftPayout(shift: PendingShift) {
     setPayingShiftId(shift.id);
-    setPendingShifts((prev) => prev.filter((s) => s.id !== shift.id));
     try {
-      // Call process-eft-payout for each allocation; collect refs
-      const eftRefs: Record<string, string> = {};
-      for (const chip of shift.allocations) {
-        if (!chip.staff_id) continue;
-        const { data, error } = await supabase.functions.invoke('process-eft-payout', {
-          body: {
-            staff_member_id: chip.staff_id,
-            amount_cents: chip.calculated_amount,
-            location_id: shift.location_id,
-            tip_allocation_id: chip.id,
-          },
-        });
-        if (error) throw new Error(error.message ?? `EFT failed for ${chip.staff_name}`);
-        if (!data?.success) throw new Error(data?.error ?? `EFT failed for ${chip.staff_name}`);
-        eftRefs[chip.id] = data.eft_ref;
+      const { data, error } = await supabase.functions.invoke('pay-shift', { body: { shift_id: shift.id } });
+      if (error) throw new Error(await fnErrorMessage(error, 'Could not start the payout.'));
+      if (data?.status === 'paid') {
+        triggerBanner('This shift is already paid.', true);
+      } else {
+        triggerBanner('Payout started. It carries on even if you leave this page.', true);
       }
-
-      const { error: shiftError } = await supabase
-        .from('shifts')
-        .update({ status: 'paid' })
-        .eq('id', shift.id);
-      if (shiftError) throw shiftError;
-
-      fetchData();
-      triggerBanner('EFT payout processed successfully!', true);
+      await fetchData(true);
     } catch (err: unknown) {
-      setPendingShifts((prev) => [shift, ...prev]);
       const msg = err instanceof Error ? err.message : String((err as any)?.message ?? 'Unknown error');
-      triggerBanner(`Payout failed — ${msg}`, false);
+      triggerBanner(`Payout failed: ${msg}`, false);
     } finally {
       setPayingShiftId(null);
     }
   }
+
+  async function handleConfirmPayout() {
+    const shift = confirmShift;
+    if (!shift) return;
+    setConfirmShift(null);
+    await startShiftPayout(shift);
+  }
+
+  // While a shift is paying, refresh every 5 seconds to show progress.
+  const anyPaying = pendingShifts.some((sh) => sh.status === 'paying');
+  useEffect(() => {
+    if (!anyPaying) return;
+    const t = setInterval(() => { fetchData(true); }, 5000);
+    return () => clearInterval(t);
+  }, [anyPaying, fetchData]);
 
   async function handleProcessEFT(req: PayoutRequest) {
     setProcessingRequestId(req.id);
@@ -384,23 +432,16 @@ export default function PayoutsScreen() {
                     })}
                   >
                     <Text style={styles.tableStaffRow}>
-                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)} ›
+                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}{chip.paid ? ' ✓ sent' : ''} ›
                     </Text>
                   </Pressable>
                 ))}
                 <Text style={styles.tableMoreStaff}>Tap a name to see how it was worked out</Text>
               </View>
               <Text style={styles.tableTotalAmount}>{formatCents(shift.total_tips)}</Text>
-              <Pressable
-                style={[styles.tablePayBtn, payingShiftId === shift.id && styles.payBtnDisabled, { width: 148 }]}
-                disabled={payingShiftId === shift.id}
-                onPress={() => handlePayout(shift)}>
-                {payingShiftId === shift.id ? (
-                  <ActivityIndicator size="small" color={BG} />
-                ) : (
-                  <Text style={styles.payBtnText}>Pay via EFT</Text>
-                )}
-              </Pressable>
+              <View style={{ width: 148, gap: 6 }}>
+                <PayButton shift={shift} busy={payingShiftId === shift.id} onPay={() => handlePayout(shift)} onResume={() => startShiftPayout(shift)} />
+              </View>
             </View>
           ))}
         </View>
@@ -433,21 +474,12 @@ export default function PayoutsScreen() {
                   >
                     <Text style={styles.chipEmoji}>{payoutMethodEmoji(chip.payout_method)}</Text>
                     <Text style={styles.chipName}>{chip.staff_name}</Text>
-                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}</Text>
+                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}{chip.paid ? ' ✓' : ''}</Text>
                   </Pressable>
                 ))}
               </View>
             )}
-            <Pressable
-              style={[styles.payBtn, payingShiftId === shift.id && styles.payBtnDisabled]}
-              disabled={payingShiftId === shift.id}
-              onPress={() => handlePayout(shift)}>
-              {payingShiftId === shift.id ? (
-                <ActivityIndicator size="small" color={BG} />
-              ) : (
-                <Text style={styles.payBtnText}>Pay via EFT</Text>
-              )}
-            </Pressable>
+            <PayButton shift={shift} busy={payingShiftId === shift.id} onPay={() => handlePayout(shift)} onResume={() => startShiftPayout(shift)} />
           </View>
         ))
       )}

@@ -1,10 +1,10 @@
 const BASE_URL = 'https://api-sandbox.zumrails.com';
-const TIMEOUT_MS = 10_000;
+const TIMEOUT_MS = 30_000; // the sandbox sometimes takes over 10 seconds
 
 // Logging rule for this file: status codes, IDs and amounts only.
 // Never log tokens, raw API responses, names, emails or bank details.
 
-// Wraps fetch with a hard 10-second timeout. Throws a clear error on hang.
+// Wraps fetch with a hard timeout (TIMEOUT_MS). Throws a clear error on hang.
 async function timedFetch(url: string, init?: RequestInit): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
