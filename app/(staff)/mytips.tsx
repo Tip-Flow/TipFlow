@@ -272,11 +272,14 @@ export default function MyTipsScreen() {
     }
   }
 
+  // How this person is paid, as their manager set it on the Staff screen.
   function payoutMethodLabel(method: string | null): string {
-    if (method === 'etransfer') return '📱 Interac e-Transfer';
-    if (method === 'eft') return '🏦 EFT';
-    if (method === 'cash') return '💵 Cash';
-    return '📱 Interac e-Transfer';
+    return method === 'cash' ? '💵 Cash from your manager' : '🏦 EFT to your bank';
+  }
+
+  function payoutMethodNote(method: string | null, bankLinked: boolean): string {
+    if (method === 'cash') return 'Handed over by your manager';
+    return bankLinked ? 'Sent after each shift' : 'Link your bank in Profile';
   }
 
   const netAmount = unpaidCents - EFT_FEE_CENTS;
@@ -325,7 +328,7 @@ export default function MyTipsScreen() {
               <View style={styles.payoutRow}>
                 <Text style={styles.payoutLabel}>{payoutMethodLabel(hero.payoutMethod)}</Text>
                 <View style={styles.instantBadge}>
-                  <Text style={styles.instantText}>Instant · 24/7</Text>
+                  <Text style={styles.instantText}>{payoutMethodNote(hero.payoutMethod, hero.bankLinked)}</Text>
                 </View>
               </View>
             </View>
@@ -370,6 +373,7 @@ export default function MyTipsScreen() {
                           amountCents: p.amount,
                           breakdown: p.breakdown,
                           paid: true,
+                          cash: p.eftRef === 'CASH',
                         })}
                         style={[styles.payoutItem, i < Math.min(payouts.length, 10) - 1 && styles.payoutItemBorder]}>
                         <View style={styles.payoutLeft}>
@@ -382,8 +386,10 @@ export default function MyTipsScreen() {
                         </View>
                         <View style={styles.payoutRight}>
                           <Text style={styles.payoutStatus}>Paid</Text>
-                          {p.eftRef ? (
-                            <Text style={styles.payoutRef}>EFT · {p.eftRef}</Text>
+                          {p.eftRef === 'CASH' ? (
+                            <Text style={styles.payoutRef}>💵 Cash</Text>
+                          ) : p.eftRef ? (
+                            <Text style={styles.payoutRef}>🏦 EFT · {p.eftRef.replace(/^ZR-/, '').slice(0, 8)}</Text>
                           ) : null}
                           <Text style={styles.payoutRef}>Details ›</Text>
                         </View>

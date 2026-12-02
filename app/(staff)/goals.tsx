@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useFocusEffect } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
-// Demo — replace with real auth'd staff ID
-const MY_STAFF_ID = 'staff-1';
 const TODAY_DATE = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD
 
 type ShiftGoal = {
@@ -44,70 +42,26 @@ type Milestone = {
   locked: boolean;
 };
 
-// Real milestone tracking is not built yet: every milestone starts at zero
-// and is never shown as earned, so no staff member sees made-up achievements.
-const MILESTONES: Milestone[] = [
-  {
-    icon: '🔥',
-    name: '3 in a Row',
-    description: '3 shifts above 20% back-to-back — you\'re on fire!',
-    progress: 0,
-    total: 3,
-    unit: 'shifts',
-    earned: false,
-    locked: false,
-  },
-  {
-    icon: '⭐',
-    name: 'New Personal Best',
-    description: 'Smash your highest tip percentage ever.',
-    progress: 0,
-    total: 1,
-    unit: 'shift',
-    earned: false,
-    locked: false,
-  },
-  {
-    icon: '📈',
-    name: 'Beat Your Average',
-    description: 'Finish the week above your personal tip average.',
-    progress: 0,
-    total: 1,
-    unit: 'week',
-    earned: false,
-    locked: false,
-  },
-  {
-    icon: '🎯',
-    name: 'Hit Your Weekly Goal',
-    description: 'Reach your personal weekly tip % target.',
-    progress: 0,
-    total: 1,
-    unit: 'week',
-    earned: false,
-    locked: false,
-  },
-  {
-    icon: '💪',
-    name: '5 Shift Streak',
-    description: '5 shifts in a row above your personal average.',
-    progress: 0,
-    total: 5,
-    unit: 'shifts',
-    earned: false,
-    locked: false,
-  },
-  {
-    icon: '🏆',
-    name: '10 Shift Streak',
-    description: 'The ultimate streak — 10 consecutive above-average shifts.',
-    progress: 0,
-    total: 10,
-    unit: 'shifts',
-    earned: false,
-    locked: true,
-  },
-];
+// What each milestone is. Progress comes from the server (my-milestones),
+// worked out from your own nights on confirmed end-of-night reports.
+const DEFS: Record<string, { icon: string; name: string; description: string; unit: string }> = {
+  three_in_a_row: { icon: '🔥', name: '3 in a Row', description: '3 shifts at 20% tips or more, back-to-back.', unit: 'shifts' },
+  personal_best:  { icon: '⭐', name: 'New Personal Best', description: 'Beat your highest tip % ever on your latest shift.', unit: 'shift' },
+  beat_average:   { icon: '📈', name: 'Beat Your Average', description: 'This week so far, above your tip % from before.', unit: 'week' },
+  five_streak:    { icon: '💪', name: '5 Shift Streak', description: '5 shifts in a row above your personal average.', unit: 'shifts' },
+  ten_streak:     { icon: '🏆', name: '10 Shift Streak', description: 'The ultimate streak: 10 shifts in a row above your average.', unit: 'shifts' },
+};
+
+type ServerMilestone = { key: string; progress: number; total: number; earned: boolean; locked: boolean; detail?: string };
+
+function toMilestone(m: ServerMilestone): Milestone | null {
+  const d = DEFS[m.key];
+  if (!d) return null;
+  return {
+    icon: d.icon, name: d.name, description: m.detail ? `${d.description} ${m.detail}.` : d.description,
+    progress: m.progress, total: m.total, unit: d.unit, earned: m.earned, locked: m.locked,
+  };
+}
 
 function MilestoneCard({ milestone }: { milestone: Milestone }) {
   const pct = milestone.progress / milestone.total;
@@ -168,7 +122,7 @@ function MilestoneCard({ milestone }: { milestone: Milestone }) {
       {milestone.earned && (
         <View style={styles.earnedBar}>
           <Text style={styles.earnedBarText}>
-            You've earned an incentive! Your manager has been notified 🎉
+            Earned 🎉
           </Text>
         </View>
       )}
@@ -185,8 +139,25 @@ function MilestoneCard({ milestone }: { milestone: Milestone }) {
 }
 
 export default function GoalsScreen() {
-  const earnedCount = MILESTONES.filter((m) => m.earned).length;
   const [shiftGoals, setShiftGoals] = useState<ShiftGoal[]>([]);
+  const [milestones, setMilestones] = useState<Milestone[] | null>(null);
+  const [nights, setNights] = useState(0);
+  const [avgPct, setAvgPct] = useState<number | null>(null);
+  const [myStaffId, setMyStaffId] = useState<string | null>(null);
+  const earnedCount = (milestones ?? []).filter((m) => m.earned).length;
+
+  const loadMilestones = useCallback(async () => {
+    const { data, error } = await supabase.functions.invoke('my-milestones', { body: {} });
+    if (error || data?.error) {
+      console.log('[GoalsScreen] milestones failed:', error?.message ?? data?.error);
+      setMilestones([]);
+      return;
+    }
+    setMyStaffId(data?.staff_id ?? null);
+    setNights(Number(data?.nights ?? 0));
+    setAvgPct(typeof data?.average_pct === 'number' ? data.average_pct : null);
+    setMilestones(((data?.milestones ?? []) as ServerMilestone[]).map(toMilestone).filter((m): m is Milestone => !!m));
+  }, []);
 
   const loadGoals = useCallback(async () => {
     console.log('[GoalsScreen] Fetching shift goals for date:', TODAY_DATE);
@@ -207,12 +178,13 @@ export default function GoalsScreen() {
     setShiftGoals(goals);
   }, []);
 
+  const loadAll = useCallback(() => { loadGoals(); loadMilestones(); }, [loadGoals, loadMilestones]);
   useFocusEffect(
     useCallback(() => {
-      loadGoals();
-    }, [loadGoals])
+      loadAll();
+    }, [loadAll])
   );
-  useWebFocus(loadGoals);
+  useWebFocus(loadAll);
 
   return (
     <SafeAreaView style={styles.safe} edges={['top']}>
@@ -226,7 +198,7 @@ export default function GoalsScreen() {
           <View style={styles.shiftGoalsSection}>
             <Text style={styles.shiftGoalsHeading}>Tonight's Shift Goals 🎯</Text>
             {shiftGoals.map((goal) => {
-              const won = goal.winner_staff_id === MY_STAFF_ID;
+              const won = !!myStaffId && goal.winner_staff_id === myStaffId;
               return (
                 <View key={goal.id} style={[styles.shiftGoalCard, won && styles.shiftGoalCardWon]}>
                   <View style={styles.shiftGoalTop}>
@@ -243,7 +215,7 @@ export default function GoalsScreen() {
                   {won ? (
                     <View style={styles.shiftGoalWonBar}>
                       <Text style={styles.shiftGoalWonText}>
-                        🎉 You won! Your manager has been notified
+                        🎉 You won!
                       </Text>
                     </View>
                   ) : (
@@ -271,22 +243,33 @@ export default function GoalsScreen() {
         <View style={styles.summaryBar}>
           <View>
             <Text style={styles.summaryLabel}>Milestones earned</Text>
-            <Text style={styles.summaryValue}>{earnedCount} of {MILESTONES.length}</Text>
+            <Text style={styles.summaryValue}>{earnedCount} of {milestones?.length ?? 0}</Text>
+            {avgPct !== null && nights > 0 && (
+              <Text style={styles.summaryLabel}>Your average: {avgPct}% tips over {nights} shift{nights === 1 ? '' : 's'}</Text>
+            )}
           </View>
           <Text style={styles.summaryEmoji}>
-            {earnedCount >= MILESTONES.length ? '🏆' : earnedCount > 0 ? '⭐' : '💫'}
+            {milestones?.length && earnedCount >= milestones.length ? '🏆' : earnedCount > 0 ? '⭐' : '💫'}
           </Text>
         </View>
 
         {/* Milestone cards */}
-        {MILESTONES.map((m) => (
-          <MilestoneCard key={m.name} milestone={m} />
-        ))}
+        {milestones === null ? (
+          <ActivityIndicator color={BLUE} style={{ marginVertical: 24 }} />
+        ) : nights === 0 ? (
+          <View style={styles.footerBar}>
+            <Text style={styles.footerText}>
+              Milestones follow your tip % as a server (tips ÷ sales). They start once you've served a shift on a confirmed end-of-night report.
+            </Text>
+          </View>
+        ) : (
+          milestones.map((m) => <MilestoneCard key={m.name} milestone={m} />)
+        )}
 
         {/* Footer message */}
         <View style={styles.footerBar}>
           <Text style={styles.footerText}>
-            ✨ Every milestone you hit is a reflection of your own growth. Your manager is notified when you earn an incentive.
+            ✨ Every milestone you hit is a reflection of your own growth. Based on your shifts on confirmed end-of-night reports.
           </Text>
         </View>
 
