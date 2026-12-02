@@ -15,6 +15,7 @@ import {
 } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { supabase } from '@/lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
 const BG = '#09100e';
@@ -94,6 +95,7 @@ export default function RewardsScreen() {
       const { data: locData } = await supabase
         .from('locations')
         .select('id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();
@@ -151,6 +153,7 @@ export default function RewardsScreen() {
       const { data: locData } = await supabase
         .from('locations')
         .select('id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();

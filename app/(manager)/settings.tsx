@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 import { ZumConnectModal } from '../../components/ZumConnectModal';
 import { useLocationId } from '../../hooks/useLocationId';
 import { TipRulesEditor } from '../../components/TipRulesEditor';
@@ -222,6 +223,7 @@ function HousePoolTab() {
         const { data: loc } = await supabase
           .from('locations')
           .select('id, house_pool_balance, house_pool_pay_period')
+          .match(activeLocationMatch())
           .order('created_at', { ascending: true })
           .limit(1)
           .single();

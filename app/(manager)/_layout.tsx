@@ -5,6 +5,7 @@ import { HapticTab } from '@/components/haptic-tab';
 import { IconSymbol } from '@/components/ui/icon-symbol';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { ErrorBoundary } from '@/app/components/ErrorBoundary';
+import { ActiveLocationBar } from '@/components/ActiveLocationBar';
 
 const BG = '#09100e';
 const BLUE = '#4169E1';
@@ -26,6 +27,7 @@ export default function ManagerLayout() {
       <View style={{ flex: 1, flexDirection: 'row', backgroundColor: BG }}>
         {isDesktop && <DesktopSidebar />}
         <View style={{ flex: 1 }}>
+          <ActiveLocationBar />
           <Tabs
             screenOptions={{
               headerShown: false,

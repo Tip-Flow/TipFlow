@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
 const BG = '#09100e';
@@ -89,6 +90,7 @@ export default function HousePool() {
       const { data: loc, error: locError } = await supabase
         .from('locations')
         .select('id, name, house_pool_balance, last_house_pool_payout_at')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();

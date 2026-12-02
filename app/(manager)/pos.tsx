@@ -23,6 +23,7 @@ import { parseCSV, CSVParseResult, CSVStaffRow } from '@/lib/csvParser';
 import { parseOCRText, OCRParseResult } from '@/lib/ocrParser';
 import { formatSyncSummary, SyncSummary } from '@/lib/syncInviteGate';
 import { supabase } from '../../lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 import { useLocationId } from '@/hooks/useLocationId';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
@@ -176,6 +177,7 @@ export default function POSScreen() {
         const { data: loc, error: locErr } = await supabase
           .from('locations')
           .select('id')
+          .match(activeLocationMatch())
           .order('created_at', { ascending: true })
           .limit(1)
           .single();
@@ -266,6 +268,7 @@ export default function POSScreen() {
       const { data: loc, error: locErr } = await supabase
         .from('locations')
         .select('id, push_company_id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();
@@ -362,6 +365,7 @@ export default function POSScreen() {
       const { data: loc, error: locErr } = await supabase
         .from('locations')
         .select('push_company_id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();
@@ -396,6 +400,7 @@ export default function POSScreen() {
       const { data: loc, error: locErr } = await supabase
         .from('locations')
         .select('id, push_company_id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();
@@ -445,6 +450,7 @@ export default function POSScreen() {
       const { data: loc, error: locErr } = await supabase
         .from('locations')
         .select('id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();
@@ -550,6 +556,7 @@ export default function POSScreen() {
       const { data: loc, error: locErr } = await supabase
         .from('locations')
         .select('id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();

@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { activeLocationColumnMatch } from '@/lib/activeLocation';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { PayoutStatement, EFT_FEE_CENTS, type Breakdown, type Statement } from '../../components/PayoutStatement';
@@ -211,6 +212,7 @@ export default function PayoutsScreen() {
             'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
           )
           .in('status', ['calculated', 'pending', 'paying'])
+          .match(activeLocationColumnMatch())
           .order('date', { ascending: false }),
         supabase
           .from('shifts')
@@ -218,11 +220,13 @@ export default function PayoutsScreen() {
             'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, staff_members(name, payout_method))'
           )
           .eq('status', 'paid')
+          .match(activeLocationColumnMatch())
           .order('date', { ascending: false })
           .limit(20),
         supabase
           .from('payout_requests')
           .select('id, staff_id, location_id, amount, fee, net_amount, status, requested_at, staff_members(name)')
+          .match(activeLocationColumnMatch())
           .eq('status', 'pending')
           .order('requested_at', { ascending: false }),
       ]);
@@ -283,6 +287,11 @@ export default function PayoutsScreen() {
       }));
 
       setPendingShifts(pending);
+      // Newest shift first; within a shift, names A–Z.
+      historyRows.sort((x, y) =>
+        (y.shift_date ?? '').localeCompare(x.shift_date ?? '') ||
+        x.shift_name.localeCompare(y.shift_name) ||
+        x.staff_name.localeCompare(y.staff_name, undefined, { sensitivity: 'base' }));
       setHistory(historyRows);
       setPayoutRequests(requests);
     } catch (err: unknown) {

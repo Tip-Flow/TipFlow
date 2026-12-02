@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect } from 'react';
 import { Platform } from 'react-native';
 import { supabase } from '../lib/supabase';
+import { activeLocationMatch } from '../lib/activeLocation';
 
 export type UseLocationIdResult = {
   locationId: string | null;
@@ -62,11 +63,13 @@ export function useLocationId(): UseLocationIdResult {
           .eq('id', mgr.location_id)
           .single();
       } else {
-        // Fallback for admins or users not in the managers table.
-        console.log('[useLocationId] no manager row — falling back to first location');
+        // Owners and regional managers (no single location) use the restaurant
+        // they opened with "Open as manager"; admins fall back to the first.
+        console.log('[useLocationId] no manager location — using the opened restaurant or the first');
         locationQuery = supabase
           .from('locations')
           .select('id, name')
+          .match(activeLocationMatch())
           .order('created_at', { ascending: true })
           .limit(1)
           .single();

@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { activeLocationMatch, activeLocationColumnMatch } from '@/lib/activeLocation';
 import { getDailyQuote, Quote } from '../../lib/quotes';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { useWebFocus } from '@/hooks/useWebFocus';
@@ -53,10 +54,10 @@ export default function ManagerHome() {
   const fetchDashboardData = useCallback(async () => {
     try {
       const [locationRes, staffRes, shiftsRes, bankRes] = await Promise.all([
-        supabase.from('locations').select('name, house_pool_balance').limit(1),
-        supabase.from('staff_members').select('id'),
-        supabase.from('shifts').select('total_tips'),
-        supabase.from('staff_members').select('id').eq('bank_linked', false),
+        supabase.from('locations').select('name, house_pool_balance').match(activeLocationMatch()).limit(1),
+        supabase.from('staff_members').select('id').match(activeLocationColumnMatch()),
+        supabase.from('shifts').select('total_tips').match(activeLocationColumnMatch()),
+        supabase.from('staff_members').select('id').eq('bank_linked', false).match(activeLocationColumnMatch()),
       ]);
 
       console.log('[fetchDashboardData] locationRes:', {

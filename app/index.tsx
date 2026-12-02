@@ -15,6 +15,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { supabase } from '../lib/supabase';
+import { setActiveLocation } from '../lib/activeLocation';
 import DailyQuote from './components/DailyQuote';
 import ShiftGoalsSplash, { ShiftGoal } from './components/ShiftGoalsSplash';
 
@@ -399,6 +400,7 @@ export default function LoginScreen() {
       // 6. Resolve role and navigate
       let role: Awaited<ReturnType<typeof resolveRole>>;
       try {
+        setActiveLocation(null); // a fresh login starts in its own view
         role = await resolveRole(userEmail);
       } catch (resolveErr) {
         if (isTimeoutError(resolveErr)) {
@@ -467,6 +469,7 @@ export default function LoginScreen() {
 
       let role: Awaited<ReturnType<typeof resolveRole>>;
       try {
+        setActiveLocation(null); // a fresh login starts in its own view
         role = await resolveRole(trimmedEmail);
       } catch (resolveErr) {
         if (isTimeoutError(resolveErr)) {

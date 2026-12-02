@@ -19,6 +19,7 @@ import {
 import { useFocusEffect } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { supabase } from '@/lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import {
   calculateShiftSummary,
@@ -345,6 +346,7 @@ export default function CalculateScreen() {
         const { data: locData } = await supabase
           .from('locations')
           .select('id, push_labour_cache, push_labour_cache_date, squirrel_sales_cache, squirrel_sales_cache_date')
+          .match(activeLocationMatch())
           .order('created_at', { ascending: true })
           .limit(1)
           .single();

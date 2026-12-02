@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { activeLocationMatch } from '@/lib/activeLocation';
 
 const BG     = '#09100e';
 const CARD   = '#162019';
@@ -130,6 +131,7 @@ export default function ShiftGoalsScreen() {
       const { data: locationData, error: locationError } = await supabase
         .from('locations')
         .select('id')
+        .match(activeLocationMatch())
         .order('created_at', { ascending: true })
         .limit(1)
         .single();

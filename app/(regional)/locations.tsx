@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -46,6 +46,17 @@ type LocationRow = {
 export default function RegionalLocations() {
   const router = useRouter();
   const [locations, setLocations] = useState<LocationRow[]>([]);
+  // Only owners add restaurants (regional managers look after assigned ones).
+  const [isOwner, setIsOwner] = useState(false);
+  useEffect(() => {
+    (async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) return;
+      const { data } = await supabase.from('managers').select('role')
+        .or(`auth_user_id.eq.${session.user.id},email.eq.${(session.user.email ?? '').toLowerCase()}`);
+      setIsOwner((data ?? []).some((m) => m.role === 'owner'));
+    })();
+  }, []);
   const [loading, setLoading] = useState(true);
 
   const [modalVisible, setModalVisible] = useState(false);
@@ -223,9 +234,11 @@ export default function RegionalLocations() {
         <View style={styles.countBadge}>
           <Text style={styles.countText}>{locations.length} location{locations.length !== 1 ? 's' : ''}</Text>
         </View>
-        <Pressable style={styles.addBtn} onPress={openModal}>
-          <Text style={styles.addBtnText}>+ Add Location</Text>
-        </Pressable>
+        {isOwner && (
+          <Pressable style={styles.addBtn} onPress={openModal}>
+            <Text style={styles.addBtnText}>+ Add Location</Text>
+          </Pressable>
+        )}
       </View>
 
       <Modal visible={modalVisible} transparent animationType="fade" onRequestClose={() => setModalVisible(false)}>

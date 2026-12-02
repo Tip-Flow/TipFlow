@@ -11,6 +11,7 @@ import {
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { TipRulesEditor } from '../../components/TipRulesEditor';
+import { setActiveLocation } from '../../lib/activeLocation';
 import { useFocusEffect } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
@@ -266,6 +267,16 @@ export default function LocationDetail() {
             <Text style={styles.locationName}>{location.name}</Text>
           </View>
           <Text style={styles.locationCity}>{location.city}</Text>
+          {/* Open this restaurant's GM screens: Payouts, Daily Report, Calculate… */}
+          <Pressable
+            style={{ marginTop: 12, alignSelf: 'flex-start', backgroundColor: BLUE, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 16 }}
+            onPress={() => {
+              setActiveLocation({ id: String(locationId), name: location.name });
+              router.replace('/(manager)/home');
+            }}
+          >
+            <Text style={{ color: '#ffffff', fontWeight: '800', fontSize: 15 }}>Open as manager →</Text>
+          </Pressable>
         </View>
 
         {/* KPI cards */}
