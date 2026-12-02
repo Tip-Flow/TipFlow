@@ -1,5 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { canActOnLocation } from '../_shared/access.ts';
+import { ALLOC_SELECT, classify, settleShift, type AllocRow } from '../_shared/payState.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -8,7 +9,6 @@ const corsHeaders = {
 
 const ADMIN_EMAILS = ['sukhi.muker@gmail.com', 'sukhi@drsukhi.com'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const EFT_FEE_CENTS = 99;      // payouts at or below the fee can't be sent
 const CONCURRENCY = 3;         // payments sent at the same time
 const TIME_BUDGET_MS = 110_000; // stop starting new payments after this; Resume finishes
 
@@ -75,21 +75,22 @@ Deno.serve(async (req: Request) => {
 
     const { data: allocs, error: allocErr } = await admin
       .from('tip_allocations')
-      .select('id, staff_id, calculated_amount, paid_at, eft_ref, approval_status, staff_members(name)')
+      .select(ALLOC_SELECT)
       .eq('shift_id', shiftId);
     if (allocErr) throw new Error(`payouts lookup failed: ${allocErr.message}`);
 
-    // Declined payouts are never paid; ones waiting for approval wait.
-    const payable = (allocs ?? []).filter((a) =>
-      Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS && a.approval_status !== 'declined');
-    const todo = payable.filter((a) => !a.paid_at && a.approval_status !== 'pending');
-    const waiting = payable.filter((a) => !a.paid_at && a.approval_status === 'pending').length;
+    // Only EFT people ready to send go out now. Cash is handed over by the GM;
+    // approvals, and EFT people with no bank yet, wait (payState.ts).
+    const rows = (allocs ?? []) as AllocRow[];
+    const payable = rows.filter((a) => classify(a) !== 'skip');
+    const todo = rows.filter((a) => classify(a) === 'eft');
+    const waiting = rows.filter((a) => classify(a) !== 'eft' && classify(a) !== 'skip' && classify(a) !== 'paid').length;
 
     await admin.from('shifts')
       .update({
         status: 'paying',
         payout_started_at: new Date().toISOString(),
-        payout_note: `Paying ${todo.length} of ${payable.length}…${waiting ? ` (${waiting} waiting for approval)` : ''}`,
+        payout_note: `Sending ${todo.length} of ${payable.length} by EFT…${waiting ? ` (${waiting} not by EFT now)` : ''}`,
       })
       .eq('id', shiftId);
     console.log('[pay-shift] start | shift', shiftId, '| to pay', todo.length, 'of', payable.length);
@@ -132,28 +133,7 @@ Deno.serve(async (req: Request) => {
       await Promise.all(Array.from({ length: Math.min(CONCURRENCY, todo.length) }, worker));
 
       // Where did we get to? Read it back from the database, not from memory.
-      const { data: after } = await admin
-        .from('tip_allocations')
-        .select('calculated_amount, paid_at, approval_status')
-        .eq('shift_id', shiftId);
-      const pay = (after ?? []).filter((a) =>
-        Math.round(Number(a.calculated_amount)) > EFT_FEE_CENTS && a.approval_status !== 'declined');
-      const paid = pay.filter((a) => a.paid_at).length;
-      const held = pay.filter((a) => !a.paid_at && a.approval_status === 'pending').length;
-
-      if (paid === pay.length) {
-        await admin.from('shifts').update({ status: 'paid', payout_note: null }).eq('id', shiftId);
-        console.log('[pay-shift] DONE | shift', shiftId, '| paid', paid);
-      } else {
-        const left = pay.length - paid;
-        const note = problems.length
-          ? `${paid} of ${pay.length} sent. Needs attention: ${problems.join(' · ')}`
-          : held === left
-            ? `${paid} of ${pay.length} sent. ${held} waiting for the regional manager's approval; press Resume once approved.`
-            : `${paid} of ${pay.length} sent. ${left} left: press Resume to finish.`;
-        await admin.from('shifts').update({ status: 'paying', payout_note: note.slice(0, 1000) }).eq('id', shiftId);
-        console.log('[pay-shift] STOPPED | shift', shiftId, '| paid', paid, 'of', pay.length);
-      }
+      await settleShift(admin, shiftId, problems);
     })();
 
     if (typeof EdgeRuntime !== 'undefined' && EdgeRuntime?.waitUntil) {

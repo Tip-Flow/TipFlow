@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Animated,
+  Platform,
   Modal,
   ScrollView,
   StyleSheet,
@@ -42,18 +44,45 @@ type StaffChip = {
   breakdown: Breakdown | null;
   paid: boolean;
   approval: string | null; // 'pending' (held for approval), 'approved', 'declined'
+  bank_linked: boolean;
+  eft_ref: string | null;  // 'CASH' once cash is handed over
 };
 
-function approvalTag(c: { approval: string | null; paid: boolean }): string {
-  if (c.paid) return ' ✓ sent';
+const isCash = (method: string | null | undefined) => method === 'cash';
+
+// Cash still to hand over: set to cash, not paid, not held or declined.
+function cashToHandOver(c: StaffChip): boolean {
+  return isCash(c.payout_method) && !c.paid && c.calculated_amount > 0 &&
+    c.approval !== 'pending' && c.approval !== 'declined';
+}
+
+// Sent by EFT when Pay/Resume is pressed.
+function sendsByEft(c: StaffChip): boolean {
+  return !isCash(c.payout_method) && !c.paid && c.calculated_amount > EFT_FEE_CENTS &&
+    c.approval !== 'pending' && c.approval !== 'declined';
+}
+
+function statusTag(c: StaffChip): string {
+  if (c.paid) return c.eft_ref === 'CASH' ? ' ✓ cash handed over' : ' ✓ sent';
   if (c.approval === 'pending') return ' ⏳ waiting for approval';
   if (c.approval === 'declined') return ' ✕ declined';
+  if (isCash(c.payout_method)) return c.calculated_amount > 0 ? ' 💵 cash to hand over' : '';
+  if (!c.bank_linked && c.calculated_amount > EFT_FEE_CENTS) return ' 🏦 bank not linked yet';
   if (c.approval === 'approved') return ' ✓ approved';
   return '';
 }
 
-// What a history line really is: sent, declined, or not sent (e.g. under the fee).
-function historyStatus(item: { paid_at: string | null; approval_status: string | null }) {
+function confirmAsk(title: string, message: string): Promise<boolean> {
+  if (Platform.OS === 'web') return Promise.resolve(window.confirm(`${title}\n\n${message}`));
+  return new Promise((resolve) => Alert.alert(title, message, [
+    { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+    { text: 'Yes', onPress: () => resolve(true) },
+  ]));
+}
+
+// What a history line really is: sent, paid in cash, declined, or not sent.
+function historyStatus(item: { paid_at: string | null; approval_status: string | null; eft_ref?: string | null }) {
+  if (item.paid_at && item.eft_ref === 'CASH') return { label: 'Paid cash', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
   if (item.paid_at) return { label: 'Sent', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
   if (item.approval_status === 'declined') return { label: 'Declined', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' };
   return { label: 'Not sent', color: AMBER, bg: 'rgba(245,158,11,0.15)' };
@@ -97,6 +126,7 @@ type HistoryAllocation = {
   calculated_amount: number;
   paid_at: string | null;
   approval_status: string | null;
+  eft_ref: string | null;
   breakdown: Breakdown | null;
 };
 
@@ -132,27 +162,41 @@ function formatCentsExact(cents: number): string {
   return '$' + (cents / 100).toFixed(2);
 }
 
+// Everyone is paid by EFT unless the GM set them to cash on the Staff screen.
 function payoutMethodLabel(method: string | null): string {
-  switch (method) {
-    case 'etransfer': return '📱 e-Transfer';
-    case 'eft': return '🏦 EFT';
-    default: return '💵 Cash';
-  }
+  return isCash(method) ? '💵 Cash' : '🏦 EFT';
 }
 
 function payoutMethodEmoji(method: string | null): string {
-  switch (method) {
-    case 'etransfer': return '📱';
-    case 'eft': return '🏦';
-    default: return '💵';
-  }
+  return isCash(method) ? '💵' : '🏦';
+}
+
+// One button per person to be paid in cash, once the GM has handed it over.
+function CashHandover({ shift, busyId, onMark }: {
+  shift: PendingShift; busyId: string | null; onMark: (c: StaffChip) => void;
+}) {
+  const due = shift.allocations.filter(cashToHandOver);
+  if (!due.length) return null;
+  return (
+    <View style={{ gap: 6, marginTop: 6 }}>
+      {due.map((c) => (
+        <Pressable key={c.id} disabled={busyId === c.id} onPress={() => onMark(c)}
+          style={{ borderColor: GREEN, borderWidth: 1, borderRadius: 10, paddingVertical: 8, paddingHorizontal: 10, alignItems: 'center' }}>
+          {busyId === c.id
+            ? <ActivityIndicator size="small" color={GREEN} />
+            : <Text style={{ color: GREEN, fontWeight: '700', fontSize: 13, textAlign: 'center' }}>💵 {c.staff_name}: {formatCentsExact(c.calculated_amount)} cash handed over</Text>}
+        </Pressable>
+      ))}
+    </View>
+  );
 }
 
 // Pay via EFT, or the progress of a payout running on the server.
 function PayButton({ shift, busy, onPay, onResume }: {
   shift: PendingShift; busy: boolean; onPay: () => void; onResume: () => void;
 }) {
-  const payable = shift.allocations.filter((c) => c.calculated_amount > EFT_FEE_CENTS && c.approval !== 'declined');
+  const payable = shift.allocations.filter((c) => c.approval !== 'declined' &&
+    (isCash(c.payout_method) ? c.calculated_amount > 0 : c.calculated_amount > EFT_FEE_CENTS));
   const sent = payable.filter((c) => c.paid).length;
   if (shift.status === 'paying') {
     const running = isRunning(shift);
@@ -226,7 +270,7 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, approval_status, staff_members(name, payout_method))'
+            'id, name, date, total_tips, status, payout_note, payout_started_at, locations(id, name), tip_allocations(id, staff_id, calculated_amount, paid_at, eft_ref, breakdown, approval_status, staff_members(name, payout_method, bank_linked))'
           )
           .in('status', ['calculated', 'pending', 'paying'])
           .match(activeLocationColumnMatch())
@@ -234,7 +278,7 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, breakdown, approval_status, staff_members(name, payout_method))'
+            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, eft_ref, breakdown, approval_status, staff_members(name, payout_method))'
           )
           .eq('status', 'paid')
           .match(activeLocationColumnMatch())
@@ -276,6 +320,8 @@ export default function PayoutsScreen() {
           breakdown: (a.breakdown ?? null) as Breakdown | null,
           paid: !!a.paid_at,
           approval: a.approval_status ?? null,
+          bank_linked: !!a.staff_members?.bank_linked,
+          eft_ref: a.eft_ref ?? null,
         })).sort((x: StaffChip, y: StaffChip) => x.staff_name.localeCompare(y.staff_name, undefined, { sensitivity: 'base' })),
       }));
 
@@ -291,6 +337,7 @@ export default function PayoutsScreen() {
             calculated_amount: a.calculated_amount,
             paid_at: a.paid_at,
             approval_status: a.approval_status ?? null,
+            eft_ref: a.eft_ref ?? null,
             breakdown: (a.breakdown ?? null) as Breakdown | null,
           });
         }
@@ -353,6 +400,28 @@ export default function PayoutsScreen() {
       triggerBanner(`Payout failed: ${msg}`, false);
     } finally {
       setPayingShiftId(null);
+    }
+  }
+
+  // The GM confirms they handed someone their tips in cash.
+  const [markingCashId, setMarkingCashId] = useState<string | null>(null);
+  async function markCashHandedOver(c: StaffChip) {
+    const ok = await confirmAsk(
+      'Cash handed over?',
+      `Confirm you've given ${c.staff_name} ${formatCentsExact(c.calculated_amount)} in cash. This records them as paid.`,
+    );
+    if (!ok) return;
+    setMarkingCashId(c.id);
+    try {
+      const { data, error } = await supabase.functions.invoke('mark-cash-paid', { body: { allocation_id: c.id } });
+      if (error) throw new Error(await fnErrorMessage(error, 'Could not record the cash.'));
+      if (data?.error) throw new Error(data.error);
+      triggerBanner(`${c.staff_name}: ${formatCentsExact(c.calculated_amount)} cash recorded`, true);
+      await fetchData(true);
+    } catch (err: unknown) {
+      triggerBanner(err instanceof Error ? err.message : 'Could not record the cash.', false);
+    } finally {
+      setMarkingCashId(null);
     }
   }
 
@@ -460,10 +529,11 @@ export default function PayoutsScreen() {
                     onPress={() => setStatement({
                       staffName: chip.staff_name, shiftName: shift.name, date: formatDate(shift.date),
                       amountCents: chip.calculated_amount, breakdown: chip.breakdown,
+                      paid: chip.paid, cash: isCash(chip.payout_method) || chip.eft_ref === 'CASH',
                     })}
                   >
                     <Text style={styles.tableStaffRow}>
-                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}{approvalTag(chip)} ›
+                      {payoutMethodEmoji(chip.payout_method)} {chip.staff_name} · {formatCents(chip.calculated_amount)}{statusTag(chip)} ›
                     </Text>
                   </Pressable>
                 ))}
@@ -472,6 +542,7 @@ export default function PayoutsScreen() {
               <Text style={styles.tableTotalAmount}>{formatCents(shift.total_tips)}</Text>
               <View style={{ width: 148, gap: 6 }}>
                 <PayButton shift={shift} busy={payingShiftId === shift.id} onPay={() => handlePayout(shift)} onResume={() => startShiftPayout(shift)} />
+                <CashHandover shift={shift} busyId={markingCashId} onMark={markCashHandedOver} />
               </View>
             </View>
           ))}
@@ -501,16 +572,18 @@ export default function PayoutsScreen() {
                     onPress={() => setStatement({
                       staffName: chip.staff_name, shiftName: shift.name, date: formatDate(shift.date),
                       amountCents: chip.calculated_amount, breakdown: chip.breakdown,
+                      paid: chip.paid, cash: isCash(chip.payout_method) || chip.eft_ref === 'CASH',
                     })}
                   >
                     <Text style={styles.chipEmoji}>{payoutMethodEmoji(chip.payout_method)}</Text>
                     <Text style={styles.chipName}>{chip.staff_name}</Text>
-                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}{approvalTag(chip)}</Text>
+                    <Text style={styles.chipAmount}>{formatCents(chip.calculated_amount)}{statusTag(chip)}</Text>
                   </Pressable>
                 ))}
               </View>
             )}
             <PayButton shift={shift} busy={payingShiftId === shift.id} onPay={() => handlePayout(shift)} onResume={() => startShiftPayout(shift)} />
+            <CashHandover shift={shift} busyId={markingCashId} onMark={markCashHandedOver} />
           </View>
         ))
       )}
@@ -625,12 +698,13 @@ export default function PayoutsScreen() {
               onPress={() => setStatement({
                 staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
                 amountCents: item.calculated_amount, breakdown: item.breakdown, paid: !!item.paid_at,
+                cash: item.eft_ref === 'CASH' || (!item.paid_at && isCash(item.payout_method)),
               })}
               style={[styles.tableRow, index < history.length - 1 && styles.tableRowBorder]}>
               <Text style={[styles.tableShiftName, { flex: 2 }]}>{item.staff_name} ›</Text>
               <Text style={[styles.tableCell, { flex: 2 }]}>{item.shift_name}</Text>
               <Text style={styles.tableCell}>{formatDate(item.shift_date)}</Text>
-              <Text style={styles.tableCell}>{payoutMethodLabel(item.payout_method)}</Text>
+              <Text style={styles.tableCell}>{item.paid_at ? (item.eft_ref === 'CASH' ? '💵 Cash' : '🏦 EFT') : payoutMethodLabel(item.payout_method)}</Text>
               <Text style={styles.tableTotalAmount}>{formatCents(item.calculated_amount)}</Text>
               <View style={[styles.sentBadge, { width: 78, backgroundColor: historyStatus(item).bg }]}>
                 <Text style={[styles.sentText, { color: historyStatus(item).color }]}>{historyStatus(item).label}</Text>
@@ -646,6 +720,7 @@ export default function PayoutsScreen() {
               onPress={() => setStatement({
                 staffName: item.staff_name, shiftName: item.shift_name, date: formatDate(item.shift_date),
                 amountCents: item.calculated_amount, breakdown: item.breakdown, paid: !!item.paid_at,
+                cash: item.eft_ref === 'CASH' || (!item.paid_at && isCash(item.payout_method)),
               })}
               style={[
                 styles.historyRow,
@@ -656,7 +731,7 @@ export default function PayoutsScreen() {
                 <Text style={styles.historyShift}>
                   {item.shift_name} · {formatDate(item.shift_date)}
                 </Text>
-                <Text style={styles.historyMethod}>{payoutMethodLabel(item.payout_method)}</Text>
+                <Text style={styles.historyMethod}>{item.paid_at ? (item.eft_ref === 'CASH' ? '💵 Cash' : '🏦 EFT') : payoutMethodLabel(item.payout_method)}</Text>
               </View>
               <View style={styles.historyRight}>
                 <Text style={styles.historyAmount}>{formatCents(item.calculated_amount)}</Text>
@@ -698,7 +773,7 @@ export default function PayoutsScreen() {
 
             <View style={styles.modalDivider} />
 
-            {(confirmShift?.allocations ?? []).map((chip) => (
+            {(confirmShift?.allocations ?? []).filter(sendsByEft).map((chip) => (
               <View key={chip.id} style={styles.modalStaffRow}>
                 <Text style={styles.modalStaffName}>
                   {payoutMethodEmoji(chip.payout_method)} {chip.staff_name}
@@ -711,10 +786,11 @@ export default function PayoutsScreen() {
 
             <View style={styles.modalTotalRow}>
               <Text style={styles.modalTotalLabel}>Total</Text>
-              <Text style={styles.modalTotalAmount}>{formatCents(confirmShift?.total_tips ?? 0)}</Text>
+              <Text style={styles.modalTotalAmount}>{formatCents((confirmShift?.allocations ?? []).filter(sendsByEft).reduce((t, c) => t + c.calculated_amount, 0))}</Text>
             </View>
             <Text style={styles.modalShiftDate}>
-              {(confirmShift?.allocations ?? []).filter((c) => c.calculated_amount > 0).length} payments. A ${(EFT_FEE_CENTS / 100).toFixed(2)} EFT fee is taken from each one.
+              {(confirmShift?.allocations ?? []).filter(sendsByEft).length} EFT payments. A ${(EFT_FEE_CENTS / 100).toFixed(2)} fee is taken from each one.
+              {(confirmShift?.allocations ?? []).some(cashToHandOver) ? ` Cash people aren't sent anything: you hand them their cash and tap "Cash handed over".` : ''}
             </Text>
 
             <View style={styles.modalButtons}>

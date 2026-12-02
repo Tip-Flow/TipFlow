@@ -30,6 +30,7 @@ export type Statement = {
   amountCents: number;   // the payout (calculated_amount)
   breakdown: Breakdown | null;
   paid?: boolean;
+  cash?: boolean;        // paid in cash by the GM: no EFT, no fee
 };
 
 const ROLE_LABEL: Record<string, string> = {
@@ -96,7 +97,13 @@ export function PayoutStatement({ statement, onClose }: { statement: Statement |
               <Text style={s.totalLabel}>{st && st.amountCents < 0 ? 'Owes the house' : 'Payout'}</Text>
               <Text style={s.total}>{money(st?.amountCents ?? 0)}</Text>
             </View>
-            {st && st.amountCents > EFT_FEE_CENTS && (
+            {st?.cash && st.amountCents > 0 && (
+              <View style={s.row}>
+                <Text style={s.totalLabel}>{st.paid ? 'Handed over in cash' : 'To hand over in cash'} (no fee)</Text>
+                <Text style={[s.total, { color: GREEN }]}>{money(st.amountCents)}</Text>
+              </View>
+            )}
+            {st && !st.cash && st.amountCents > EFT_FEE_CENTS && (
               <>
                 <View style={s.row}>
                   <Text style={s.label}>EFT fee (taken from this payment)</Text>

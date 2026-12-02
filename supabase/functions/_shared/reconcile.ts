@@ -1,4 +1,5 @@
 import { findPayoutsByComment } from './zumrails.ts';
+import { settleShift } from './payState.ts';
 
 // When Zum Rails doesn't answer in time, a payout is left "claimed" (eft_ref
 // 'claiming-…') so nobody pays it twice. This finds out what really happened:
@@ -67,19 +68,10 @@ export async function reconcileAllocation(admin: any, id: string): Promise<{
   return found.trustworthy ? { outcome: 'waiting' } : { outcome: 'unchecked', detail: 'Zum Rails search not reliable' };
 }
 
-// A shift is paid once everyone payable (over the fee, not declined) is paid.
+// After a payout is recorded, the shift may now be fully paid.
 // deno-lint-ignore no-explicit-any
 export async function refreshShiftStatus(admin: any, shiftId: string): Promise<void> {
   const { data: shift } = await admin.from('shifts').select('status').eq('id', shiftId).maybeSingle();
   if (!shift || shift.status !== 'paying') return;
-  const { data: allocs } = await admin
-    .from('tip_allocations')
-    .select('calculated_amount, paid_at, approval_status')
-    .eq('shift_id', shiftId);
-  const pay = (allocs ?? []).filter((x: { calculated_amount: number; approval_status: string | null }) =>
-    Math.round(Number(x.calculated_amount)) > 99 && x.approval_status !== 'declined');
-  if (pay.length && pay.every((x: { paid_at: string | null }) => x.paid_at)) {
-    await admin.from('shifts').update({ status: 'paid', payout_note: null }).eq('id', shiftId).eq('status', 'paying');
-    console.log('[reconcile] shift', shiftId, '| all paid');
-  }
+  await settleShift(admin, shiftId);
 }

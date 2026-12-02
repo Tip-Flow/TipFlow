@@ -231,10 +231,11 @@ Deno.serve(async (req: Request) => {
 
     const { data: staff } = await admin
       .from('staff_members')
-      .select('id, name, email, location_id, zumrails_user_id')
+      .select('id, name, email, location_id, zumrails_user_id, payout_method')
       .eq('id', target.staffId).single();
     if (!staff) throw new Error('Staff member not found');
     if (staff.location_id !== target.locationId) throw new Error('Staff member is not at this location');
+    if (staff.payout_method === 'cash') throw new Error(`${staff.name} is paid in cash, not by EFT. Change it on the Staff screen to pay by EFT.`);
 
     // Claim: only one caller can win this
     if (!(await target.claim())) {

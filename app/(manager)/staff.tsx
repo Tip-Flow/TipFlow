@@ -71,11 +71,34 @@ function getInitials(name: string): string {
   return name.trim().split(/\s+/).map(n => n[0]).join('').slice(0, 2).toUpperCase();
 }
 
-function payoutMethodLabel(method: string | null): string {
-  if (method === 'etransfer') return 'Interac e-Transfer';
-  if (method === 'eft') return 'EFT';
-  if (method === 'cash') return 'Cash';
+function payoutMethodLabel(_method: string | null): string {
   return 'Bank linked';
+}
+
+// How this person is paid: EFT to their bank (the default) or cash from the GM.
+function isCash(method: string | null): boolean {
+  return method === 'cash';
+}
+
+function MethodSwitch({ member, onSetMethod }: { member: StaffMember; onSetMethod: (m: StaffMember, method: 'eft' | 'cash') => void }) {
+  const cash = isCash(member.payoutMethod);
+  return (
+    <View style={styles.methodRow}>
+      <Text style={styles.methodLabel}>Paid by</Text>
+      {(['eft', 'cash'] as const).map((m) => {
+        const on = (m === 'cash') === cash;
+        return (
+          <Pressable key={m} onPress={() => !on && onSetMethod(member, m)}
+            style={[styles.methodChip, on && styles.methodChipOn]}>
+            <Text style={[styles.methodChipText, on && styles.methodChipTextOn]}>{m === 'eft' ? '🏦 EFT' : '💵 Cash'}</Text>
+          </Pressable>
+        );
+      })}
+      {!cash && member.status !== 'linked' && (
+        <Text style={styles.methodWarn}>Held until they link a bank</Text>
+      )}
+    </View>
+  );
 }
 
 function StatusBadge({ status }: { status: BankStatus }) {
@@ -106,11 +129,13 @@ function StaffCard({
   isLast,
   onSendInvite,
   onRemove,
+  onSetMethod,
 }: {
   member: StaffMember;
   isLast: boolean;
   onSendInvite: (m: StaffMember) => void;
   onRemove: (m: StaffMember) => void;
+  onSetMethod: (m: StaffMember, method: 'eft' | 'cash') => void;
 }) {
   const color = avatarColor(member.id);
   const showResend = !!member.inviteSentAt && member.status === 'unlinked';
@@ -147,6 +172,7 @@ function StaffCard({
             </View>
           )}
         </View>
+        <MethodSwitch member={member} onSetMethod={onSetMethod} />
         {showInvite && (
           <Pressable style={styles.inviteBtn} onPress={() => onSendInvite(member)}>
             <Text style={styles.inviteBtnText}>Send Account Invite →</Text>
@@ -166,10 +192,12 @@ function StaffGridCard({
   member,
   onSendInvite,
   onRemove,
+  onSetMethod,
 }: {
   member: StaffMember;
   onSendInvite: (m: StaffMember) => void;
   onRemove: (m: StaffMember) => void;
+  onSetMethod: (m: StaffMember, method: 'eft' | 'cash') => void;
 }) {
   const color = avatarColor(member.id);
   const showResend = !!member.inviteSentAt && member.status === 'unlinked';
@@ -208,6 +236,7 @@ function StaffGridCard({
           </View>
         )}
       </View>
+      <MethodSwitch member={member} onSetMethod={onSetMethod} />
       {showInvite && (
         <Pressable style={styles.inviteBtn} onPress={() => onSendInvite(member)}>
           <Text style={styles.inviteBtnText}>Send Invite →</Text>
@@ -315,6 +344,19 @@ export default function StaffScreen() {
     return { error: null, note: data?.note ?? null };
   }
 
+  // EFT or cash: saved straight away; Payouts and Pay via EFT follow it.
+  async function handleSetMethod(member: StaffMember, method: 'eft' | 'cash') {
+    const before = member.payoutMethod;
+    setStaff((prev) => prev.map((m) => (m.id === member.id ? { ...m, payoutMethod: method } : m)));
+    const { error } = await supabase.from('staff_members').update({ payout_method: method }).eq('id', member.id);
+    if (error) {
+      setStaff((prev) => prev.map((m) => (m.id === member.id ? { ...m, payoutMethod: before } : m)));
+      const msg = `Couldn't change how ${member.name} is paid: ${error.message}`;
+      if (typeof window !== 'undefined' && typeof window.alert === 'function') window.alert(msg);
+      else Alert.alert('Not saved', msg);
+    }
+  }
+
   async function handleSendInvite(member: StaffMember) {
     if (!member.email) {
       Alert.alert('No email', 'This staff member has no email address on file.');
@@ -400,7 +442,7 @@ export default function StaffScreen() {
         .from('staff_members')
         .insert({
           location_id: locationId, name: `${first} ${last}`, role: selectedRole,
-          email: mail, bank_linked: false, payout_method: 'cash',
+          email: mail, bank_linked: false, payout_method: 'eft',
         })
         .select('id').single();
 
@@ -573,7 +615,7 @@ export default function StaffScreen() {
             <View style={styles.cardGrid}>
               {staff.map(member => (
                 <StaffGridCard key={member.id} member={member}
-                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} />
+                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
               ))}
             </View>
           ) : (
@@ -581,7 +623,7 @@ export default function StaffScreen() {
               <View style={styles.listDivider} />
               {staff.map((member, index) => (
                 <StaffCard key={member.id} member={member} isLast={index === staff.length - 1}
-                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} />
+                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
               ))}
             </View>
           )}
@@ -689,6 +731,13 @@ const styles = StyleSheet.create({
   removeBtnText: { fontSize: 10, color: RED, fontWeight: '800' },
 
   tagRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', marginTop: 2 },
+  methodRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginTop: 6 },
+  methodLabel: { fontSize: 11, fontWeight: '600', color: MUTED, marginRight: 2 },
+  methodChip: { borderWidth: 1, borderColor: BORDER, paddingHorizontal: 10, paddingVertical: 4, borderRadius: 20 },
+  methodChipOn: { borderColor: BLUE, backgroundColor: BLUE_DIM },
+  methodChipText: { fontSize: 12, fontWeight: '700', color: MUTED },
+  methodChipTextOn: { color: BLUE },
+  methodWarn: { fontSize: 11, fontWeight: '600', color: AMBER },
   tag: { backgroundColor: 'rgba(255,255,255,0.05)', borderWidth: 1, borderColor: BORDER, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 8 },
   tagText: { fontSize: 11, fontWeight: '600', color: MUTED },
   badge: { borderWidth: 1, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 20, flexShrink: 0 },
