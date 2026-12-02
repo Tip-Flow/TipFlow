@@ -44,32 +44,34 @@ type Milestone = {
   locked: boolean;
 };
 
+// Real milestone tracking is not built yet: every milestone starts at zero
+// and is never shown as earned, so no staff member sees made-up achievements.
 const MILESTONES: Milestone[] = [
   {
     icon: '🔥',
     name: '3 in a Row',
     description: '3 shifts above 20% back-to-back — you\'re on fire!',
-    progress: 3,
+    progress: 0,
     total: 3,
     unit: 'shifts',
-    earned: true,
+    earned: false,
     locked: false,
   },
   {
     icon: '⭐',
     name: 'New Personal Best',
     description: 'Smash your highest tip percentage ever.',
-    progress: 1,
+    progress: 0,
     total: 1,
     unit: 'shift',
-    earned: true,
+    earned: false,
     locked: false,
   },
   {
     icon: '📈',
     name: 'Beat Your Average',
     description: 'Finish the week above your personal tip average.',
-    progress: 1,
+    progress: 0,
     total: 1,
     unit: 'week',
     earned: false,
@@ -89,7 +91,7 @@ const MILESTONES: Milestone[] = [
     icon: '💪',
     name: '5 Shift Streak',
     description: '5 shifts in a row above your personal average.',
-    progress: 3,
+    progress: 0,
     total: 5,
     unit: 'shifts',
     earned: false,

@@ -141,7 +141,7 @@ export default function MyTipsScreen() {
       const [paidRes, unpaidRes, requestsRes] = await Promise.all([
         supabase
           .from('tip_allocations')
-          .select('id, calculated_amount, paid_at, eft_ref, shifts(name, date)')
+          .select('id, calculated_amount, paid_at, eft_ref, shift_id, shifts(name, date)')
           .eq('staff_id', member.id)
           .not('paid_at', 'is', null)
           .order('paid_at', { ascending: false })
@@ -170,14 +170,21 @@ export default function MyTipsScreen() {
 
       const loc = member.locations as any;
       const resolvedLocationId = loc?.id ?? member.location_id ?? '';
+      // Staff can't read the locations table, so ask for just their location's name.
+      let locationName: string = loc?.name ?? '';
+      if (!locationName) {
+        const { data: locName } = await supabase.rpc('current_staff_location_name');
+        if (typeof locName === 'string') locationName = locName;
+      }
       console.log('[MyTips] location — loc.id:', loc?.id ?? null, '| member.location_id:', member.location_id, '| resolved:', resolvedLocationId);
       setHero({
         staffId: member.id,
         staffName: member.name,
-        locationName: loc?.name ?? 'Your Location',
+        locationName: locationName || 'Your Location',
         locationId: resolvedLocationId,
         totalCents,
-        shiftCount: allocs.length,
+        // One shift can have several payout lines (e.g. pool share + bar tips).
+        shiftCount: new Set(allocs.map((a: any) => a.shift_id)).size,
         payoutMethod: member.payout_method,
         bankLinked: member.bank_linked ?? false,
       });

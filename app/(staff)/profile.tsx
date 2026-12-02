@@ -101,22 +101,70 @@ export default function ProfileScreen() {
   const [linkError,     setLinkError]     = useState('');
   const [linkSuccess,   setLinkSuccess]   = useState(false);
 
+  // ── The signed-in staff member's own profile and totals ───────────────────
+  const [profile, setProfile] = useState<{
+    name: string;
+    role: string;
+    locationName: string;
+    totalCents: number;
+    shiftsPaid: number;
+  } | null>(null);
+  const [profileLoading, setProfileLoading] = useState(true);
+
   useEffect(() => {
-    async function loadBankStatus() {
+    async function loadProfile() {
       try {
         const { data: { user } } = await supabase.auth.getUser();
         if (!user?.email) return;
         const { data: staff } = await supabase
           .from('staff_members')
-          .select('bank_linked')
+          .select('id, name, role, bank_linked')
           .eq('email', user.email)
           .maybeSingle();
-        if (staff) setBankLinked(staff.bank_linked ?? false);
+        if (!staff) return;
+        setBankLinked(staff.bank_linked ?? false);
+
+        // Only this person's own paid allocations (same source as My Tips).
+        const { data: allocs } = await supabase
+          .from('tip_allocations')
+          .select('calculated_amount, shift_id')
+          .eq('staff_id', staff.id)
+          .not('paid_at', 'is', null);
+        const rows = allocs ?? [];
+        const totalCents = rows.reduce((sum, a) => sum + (a.calculated_amount ?? 0), 0);
+        const shiftsPaid = new Set(rows.map((a) => a.shift_id)).size;
+
+        // Only the name of their own location (staff can't read the locations table).
+        const { data: locName } = await supabase.rpc('current_staff_location_name');
+
+        setProfile({
+          name: staff.name ?? '',
+          role: staff.role ?? '',
+          locationName: typeof locName === 'string' ? locName : '',
+          totalCents,
+          shiftsPaid,
+        });
       } catch (_) {}
-      finally { setBankLoading(false); }
+      finally {
+        setBankLoading(false);
+        setProfileLoading(false);
+      }
     }
-    loadBankStatus();
+    loadProfile();
   }, []);
+
+  const initials = (profile?.name ?? '')
+    .split(' ')
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() ?? '')
+    .join('');
+  const roleLabel = profile?.role
+    ? profile.role.charAt(0).toUpperCase() + profile.role.slice(1)
+    : '';
+  const money = (cents: number) =>
+    '$' + (cents / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const avgCents = profile && profile.shiftsPaid > 0 ? Math.round(profile.totalCents / profile.shiftsPaid) : 0;
 
   async function handleLinkBank() {
     setLinkError('');
@@ -280,36 +328,34 @@ export default function ProfileScreen() {
         <View style={styles.heroCard}>
           <View style={styles.avatarRow}>
             <View style={styles.avatarCircle}>
-              <Text style={styles.avatarText}>AD</Text>
+              {profileLoading
+                ? <ActivityIndicator color={BLUE} />
+                : <Text style={styles.avatarText}>{initials || '?'}</Text>}
             </View>
             <View style={styles.avatarInfo}>
-              <Text style={styles.name}>Alex Dubois</Text>
-              <Text style={styles.role}>Server · Ossington, Toronto</Text>
-              <View style={styles.badgeRow}>
-                <View style={styles.goldBadge}>
-                  <Text style={styles.goldBadgeText}>⭐ Gold Server</Text>
-                </View>
-                <View style={styles.amberBadge}>
-                  <Text style={styles.amberBadgeText}>🔥 5 Streak</Text>
-                </View>
-              </View>
+              <Text style={styles.name}>{profileLoading ? ' ' : (profile?.name || 'Your profile')}</Text>
+              {!profileLoading && (roleLabel || profile?.locationName) ? (
+                <Text style={styles.role}>
+                  {[roleLabel, profile?.locationName].filter(Boolean).join(' · ')}
+                </Text>
+              ) : null}
             </View>
           </View>
           <View style={styles.divider} />
           <View style={styles.statsRow}>
             <View style={styles.stat}>
-              <Text style={styles.statValue}>$4,820</Text>
-              <Text style={styles.statLabel}>Total Earned</Text>
+              <Text style={styles.statValue}>{profileLoading ? '—' : money(profile?.totalCents ?? 0)}</Text>
+              <Text style={styles.statLabel}>Total Paid</Text>
             </View>
             <View style={styles.statSep} />
             <View style={styles.stat}>
-              <Text style={styles.statValue}>22.4%</Text>
-              <Text style={styles.statLabel}>Tip Average</Text>
+              <Text style={styles.statValue}>{profileLoading ? '—' : money(avgCents)}</Text>
+              <Text style={styles.statLabel}>Avg per Shift</Text>
             </View>
             <View style={styles.statSep} />
             <View style={styles.stat}>
-              <Text style={styles.statValue}>12</Text>
-              <Text style={styles.statLabel}>Shifts</Text>
+              <Text style={styles.statValue}>{profileLoading ? '—' : String(profile?.shiftsPaid ?? 0)}</Text>
+              <Text style={styles.statLabel}>Shifts Paid</Text>
             </View>
           </View>
         </View>
