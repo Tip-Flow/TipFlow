@@ -132,9 +132,12 @@ export default function RegionalLocations() {
         .eq('auth_user_id', session.user.id)
         .maybeSingle();
 
+      if (!manager?.organisation_id) {
+        throw new Error('Your login isn\'t linked to an organisation yet, so the restaurant can\'t be added. Contact Mise support.');
+      }
       const { error } = await supabase
         .from('locations')
-        .insert({ name, city, organisation_id: manager?.organisation_id ?? null });
+        .insert({ name, city, organisation_id: manager.organisation_id });
 
       if (error) throw error;
 

@@ -158,29 +158,12 @@ export default function RegionalSettings() {
             </Text>
           </View>
 
-          {/* Default Tip Out Rules */}
+          {/* Tip-out rules live on each restaurant now */}
           <View style={styles.section}>
-            <Text style={styles.sectionTitle}>Default Tip Out Rules</Text>
-            <Text style={styles.sectionSub}>Role % of total tip pool</Text>
-            <View style={styles.settingsCard}>
-              {tipOutRules.map((item, index) => (
-                <View
-                  key={item.label}
-                  style={[styles.settingRow, index < tipOutRules.length - 1 && styles.rowBorder]}>
-                  <Text style={styles.settingLabel}>{item.label}</Text>
-                  <View style={styles.inputWrap}>
-                    <TextInput
-                      style={styles.settingInput}
-                      value={item.value}
-                      onChangeText={item.setter}
-                      keyboardType="numeric"
-                      selectTextOnFocus
-                    />
-                    <Text style={styles.inputUnit}>%</Text>
-                  </View>
-                </View>
-              ))}
-            </View>
+            <Text style={styles.sectionTitle}>Tip-Out Rules</Text>
+            <Text style={styles.sectionSub}>
+              Set for each restaurant: Locations → the restaurant → Tip-Out Rules. Calculate uses those rules.
+            </Text>
           </View>
 
           {/* Default Points Per Role */}

@@ -196,10 +196,9 @@ export function TipRulesEditor({ locationId }: { locationId: string | null }) {
               />
               <Text style={s.label}>Who receives</Text>
               <Chips
-                options={['bar', 'house_pool', 'kitchen'] as TipReceiver[]}
+                options={(d.giver === 'bar' ? ['house_pool', 'kitchen'] : ['bar', 'house_pool', 'kitchen']) as TipReceiver[]}
                 value={d.receiver}
                 labels={RECEIVER_LABELS}
-                unavailable={d.giver === 'bar' ? ['bar'] : []}
                 onChange={(v) => patch(d.key, { receiver: v })}
               />
               <Text style={s.label}>Percent</Text>

@@ -891,7 +891,9 @@ export default function CalculateScreen() {
             ...s,
             // Anyone Push says worked is switched on (runners, hosts, kitchen,
             // bartenders), so nobody who worked misses their share.
-            included: !!allocMap[s.id] || !!reportRow || (hrs !== undefined && hrs > 0),
+            // A report line with sales but no tips (e.g. a bartender who rang in
+            // one item) doesn't switch them on by itself.
+            included: !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
             hoursWorked: hrs !== undefined ? String(hrs) : '',
             reportTipsCents: reportRow ? reportRow.tipsCents : 0,
           };
