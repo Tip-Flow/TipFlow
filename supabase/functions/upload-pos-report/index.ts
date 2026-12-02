@@ -240,7 +240,8 @@ Deno.serve(async (req: Request) => {
           continue;
         }
         seen.add(a.key);
-        const staffId = keyToStaff.get(a.key) ?? null;
+        // A bar account is shared: the GM picks that night's bartenders in Review.
+        const staffId = a.kind === 'bar' ? null : (keyToStaff.get(a.key) ?? null);
         if (staffId) matchedCount++;
         lines.push({
           report_id: reportId,

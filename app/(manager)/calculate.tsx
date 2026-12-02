@@ -23,10 +23,14 @@ import { useIsDesktop } from '@/hooks/use-is-desktop';
 import {
   calculateShiftSummary,
   calculateHousePool,
+  calculateBarPots,
+  splitByHours,
   TipOutRule,
   HousePoolStaff,
   ShiftSummaryResult,
   HousePoolAllocation,
+  BarPotResult,
+  CrewMember,
 } from '@/lib/tipCalculator';
 
 // ─── Palette ──────────────────────────────────────────────────────────────────
@@ -102,6 +106,22 @@ interface SupportEntry {
 interface ReportCheck {
   totalTipsCents: number;
   lines: Array<{ staffId: string; tipsCents: number }>;
+}
+
+// A shared bar account (AM BAR, PM BAR) from the confirmed report, with
+// everyone the GM said worked it.
+interface BarPot {
+  name: string;
+  staffIds: string[];
+  salesCents: number;
+  tipsCents: number;
+}
+
+interface BarResult {
+  pots: BarPotResult[];
+  toHouseCents: number;               // all bars' tip-out to the house pool
+  tipOutCents: number;                // servers' bartender tip-out
+  tipOutShares: HousePoolAllocation[]; // that tip-out, split by hours
 }
 
 interface ActiveShift {
@@ -255,6 +275,12 @@ export default function CalculateScreen() {
   const [housePoolAllocations, setHousePoolAllocations] = useState<HousePoolAllocation[] | null>(null);
   const [saving, setSaving] = useState(false);
   const [reportCheck, setReportCheck] = useState<ReportCheck | null>(null);
+  // Every staff member at the location (any role), for bar crews.
+  const [directory, setDirectory] = useState<Array<{ id: string; name: string; role: string }>>([]);
+  const [barPots, setBarPots] = useState<BarPot[]>([]);
+  const [barToHousePct, setBarToHousePct] = useState(0);
+  const [barHours, setBarHours] = useState<Record<string, string>>({});
+  const [barResult, setBarResult] = useState<BarResult | null>(null);
 
   // Push labour hours cache: staff_member_id → hours (pre-filled from Push sync)
   const [pushHours, setPushHours] = useState<Record<string, number>>({});
@@ -314,6 +340,7 @@ export default function CalculateScreen() {
         if (error) throw error;
 
         const all = staffData ?? [];
+        setDirectory(all.map((s) => ({ id: s.id, name: s.name, role: s.role?.toLowerCase() ?? '' })));
 
         // Process Push labour cache and build hoursMap keyed by staff_member_id.
         // Pre-fill against the currently loaded shift date (today, since no
@@ -470,6 +497,30 @@ export default function CalculateScreen() {
     setSummary(null);
   }
 
+  function updateBarHours(id: string, value: string) {
+    if (/^\d{0,2}(\.\d{0,2})?$/.test(value)) {
+      setBarHours((prev) => ({ ...prev, [id]: value }));
+      setSummary(null);
+      setPushFilledIds((prev) => { const next = new Set(prev); next.delete(id); return next; });
+    }
+  }
+
+  // ── Bar crew: everyone on a bar tonight, plus any bartender switched on ──
+  const barCrewIds = new Set(barPots.flatMap((p) => p.staffIds));
+  function barCrew(): CrewMember[] {
+    const crew = new Map<string, CrewMember>();
+    for (const id of barCrewIds) {
+      const person = directory.find((d) => d.id === id);
+      crew.set(id, { staffId: id, name: person?.name ?? 'Unknown', hours: parseFloat(barHours[id] ?? '') || 0 });
+    }
+    for (const s of supportStaff) {
+      if (s.included && s.role === 'bartender' && !crew.has(s.id)) {
+        crew.set(s.id, { staffId: s.id, name: s.name, hours: parseFloat(s.hoursWorked) || 0 });
+      }
+    }
+    return [...crew.values()];
+  }
+
   // ── New Shift modal helpers ───────────────────────────────────────────────
   function openNewShiftModal() {
     setNewShiftName('');
@@ -565,6 +616,9 @@ export default function CalculateScreen() {
         })),
       );
       setReportCheck(null);
+      setBarPots([]);
+      setBarHours({});
+      setBarResult(null);
 
       // Pre-fill hours from the Push labour cache if it matches this new shift's date
       console.log('[Calculate] new shift created — checking Push cache for date:', newShiftDate);
@@ -628,7 +682,9 @@ export default function CalculateScreen() {
 
       // Re-match the Push labour cache against this shift's own date, not
       // today's date — a manager can load a pending shift from any day.
-      const { hoursMap, totalHours } = computePushHoursMap(pushCache, pushCacheDate, shift.date, allStaff);
+      const { hoursMap, totalHours } = computePushHoursMap(
+        pushCache, pushCacheDate, shift.date, directory.length ? directory : allStaff,
+      );
       const staffCount = Object.keys(hoursMap).length;
       setPushHours(hoursMap);
 
@@ -639,6 +695,8 @@ export default function CalculateScreen() {
       // Confirmed end-of-night report (PDF upload) for this shift's date.
       // Only confirmed reports are returned, and only staff matched to Mise.
       const reportMap: Record<string, { salesCents: number; tipsCents: number }> = {};
+      let pots: BarPot[] = [];
+      let toHousePct = 0;
       if (locationId) {
         try {
           const { data: rep } = await supabase.functions.invoke('get-pos-report-lines', {
@@ -651,11 +709,22 @@ export default function CalculateScreen() {
             cash_tips_cents: number;
           }>;
           for (const l of lines) {
+            // A person can have more than one account on a report: add them up.
+            const prev = reportMap[l.staff_member_id] ?? { salesCents: 0, tipsCents: 0 };
             reportMap[l.staff_member_id] = {
-              salesCents: l.net_sales_cents ?? 0,
-              tipsCents: (l.card_tips_cents ?? 0) + (l.cash_tips_cents ?? 0),
+              salesCents: prev.salesCents + (l.net_sales_cents ?? 0),
+              tipsCents: prev.tipsCents + (l.card_tips_cents ?? 0) + (l.cash_tips_cents ?? 0),
             };
           }
+          pots = ((rep?.bar_pots ?? []) as Array<{
+            name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number;
+          }>).map((p) => ({
+            name: p.name,
+            staffIds: p.staff_ids ?? [],
+            salesCents: p.net_sales_cents ?? 0,
+            tipsCents: p.tips_cents ?? 0,
+          }));
+          toHousePct = Number(rep?.bar_to_house_pct ?? 0) || 0;
         } catch (repErr) {
           console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
         }
@@ -673,6 +742,19 @@ export default function CalculateScreen() {
       setActiveShiftId(shift.id);
       setSummary(null);
       setHousePoolAllocations(null);
+      setBarResult(null);
+
+      // Bar crews: hours from Push. Anyone on a bar tonight works the bar
+      // only (one role per shift), so they're switched off as a server
+      // unless the report has their own server account.
+      const crewIds = new Set(pots.flatMap((p) => p.staffIds));
+      setBarPots(pots);
+      setBarToHousePct(toHousePct);
+      const crewHours: Record<string, string> = {};
+      for (const id of crewIds) {
+        if (hoursMap[id] !== undefined) crewHours[id] = String(hoursMap[id]);
+      }
+      setBarHours(crewHours);
 
       const filledIds = new Set<string>();
       const salesFilledIds = new Set<string>();
@@ -697,7 +779,7 @@ export default function CalculateScreen() {
           }
           return {
             ...s,
-            included: !!allocMap[s.id] || !!reportRow,
+            included: crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow),
             sales,
             tipsEarned: reportRow ? centsToDisplay(reportRow.tipsCents) : '',
             hoursWorked: hrs !== undefined ? String(hrs) : '',
@@ -719,11 +801,13 @@ export default function CalculateScreen() {
         }),
       );
 
+      for (const id of crewIds) if (hoursMap[id] !== undefined) filledIds.add(id);
       setPushFilledIds(filledIds);
       setSquirrelFilledIds(salesFilledIds);
 
       const loaded: string[] = [];
       if (reportStaffCount > 0) loaded.push(`report sales & tips for ${reportStaffCount} staff`);
+      if (pots.length > 0) loaded.push(`${pots.length} bar${pots.length === 1 ? '' : 's'}`);
       if (staffCount > 0) loaded.push(`hours for ${staffCount} staff (${Math.round(totalHours * 10) / 10}h)`);
       if (loaded.length > 0) {
         triggerPushBanner(`Loaded for ${formatDate(shift.date)} — ${loaded.join(', ')}`);
@@ -764,6 +848,41 @@ export default function CalculateScreen() {
       showAlert(
         'Missing data',
         `Enter sales, tips earned, and hours for: ${missingData.map((s) => s.name).join(', ')}`,
+      );
+      return;
+    }
+
+    // ── Bar checks: one role per shift, every bar staffed, hours known ─────
+    const crew = barCrew();
+    const emptyPots = barPots.filter((p) => p.tipsCents > 0 && p.staffIds.length === 0);
+    if (emptyPots.length > 0) {
+      showAlert(
+        'Bar has no bartenders',
+        `Add everyone who worked ${emptyPots.map((p) => p.name).join(' and ')} in Daily Report (Reopen the report), then load this shift again.`,
+      );
+      return;
+    }
+    const doubleRole = activeServers.filter((s) => crew.some((c) => c.staffId === s.id));
+    if (doubleRole.length > 0) {
+      showAlert(
+        'One role per shift',
+        `${doubleRole.map((s) => s.name).join(', ')} worked the bar tonight, so they can't also be paid as a server. ` +
+          'Switch them off as a server, or take them off the bar in Daily Report.',
+      );
+      return;
+    }
+    const noHours = crew.filter((c) => c.hours <= 0);
+    if (noHours.length > 0) {
+      showAlert(
+        'Bartender hours missing',
+        `Bar tips are split by hours. Push has no hours for: ${noHours.map((c) => c.name).join(', ')}.`,
+      );
+      return;
+    }
+    if (crew.length === 0 && DEFAULT_TIP_OUT_RULES.some((r) => r.role === 'bartender' && r.percentage > 0)) {
+      showAlert(
+        'No bartenders on this shift',
+        "The servers' bar tip-out would go to nobody. Add the bartenders to the bar in Daily Report, or switch on a bartender below.",
       );
       return;
     }
@@ -825,8 +944,28 @@ export default function CalculateScreen() {
 
       const newSummary = calculateShiftSummary(serverInputs, DEFAULT_TIP_OUT_RULES);
 
+      // Bar: each pot tips out to the house, the rest split by hours among
+      // that bar's crew; the servers' bartender tip-out is split by hours
+      // among everyone on the bar. Bartenders never share the house pool.
+      const crew = barCrew();
+      const pots = calculateBarPots(
+        barPots.map((p) => ({
+          name: p.name,
+          salesCents: p.salesCents,
+          tipsCents: p.tipsCents,
+          crew: crew.filter((c) => p.staffIds.includes(c.staffId)),
+        })),
+        barToHousePct,
+      );
+      const toHouseCents = pots.reduce((sum, p) => sum + p.toHouseCents, 0);
+      const tipOutCents = newSummary.perServerBreakdown.reduce(
+        (sum, s) => sum + s.directTipOuts.filter((t) => t.role === 'bartender').reduce((t, x) => t + x.amount, 0),
+        0,
+      );
+      const crewIds = new Set(crew.map((c) => c.staffId));
+
       const activeSupport = supportStaff.filter(
-        (s) => s.included && parseFloat(s.hoursWorked) > 0,
+        (s) => s.included && parseFloat(s.hoursWorked) > 0 && s.role !== 'bartender' && !crewIds.has(s.id),
       );
       const poolRoles: HousePoolStaff[] = activeSupport.map((s) => ({
         staffId: s.id,
@@ -835,13 +974,22 @@ export default function CalculateScreen() {
         points_per_hour: 1,
         hours_worked: parseFloat(s.hoursWorked),
       }));
-      const newPoolAllocations = calculateHousePool(newSummary.totalHousePool, poolRoles);
+      const poolTotal = newSummary.totalHousePool + toHouseCents;
+      if (poolTotal > 0 && poolRoles.length === 0) {
+        showAlert(
+          'Nobody to receive the house pool',
+          `The house pool is $${centsToDisplay(poolTotal)}, but no support staff (runners, hosts, kitchen) are switched on with hours. Switch them on below.`,
+        );
+        return;
+      }
+      const newPoolAllocations = calculateHousePool(poolTotal, poolRoles);
 
       console.log('[Calculate] results summary:', JSON.stringify(newSummary));
       console.log('[Calculate] housePool allocations:', JSON.stringify(newPoolAllocations));
 
       setSummary(newSummary);
       setHousePoolAllocations(newPoolAllocations);
+      setBarResult({ pots, toHouseCents, tipOutCents, tipOutShares: splitByHours(tipOutCents, crew) });
     } catch (err: unknown) {
       showAlert('Calculation error', err instanceof Error ? err.message : String(err));
     }
@@ -861,15 +1009,16 @@ export default function CalculateScreen() {
 
   // ── Save ──────────────────────────────────────────────────────────────────
   async function handleSaveAndPayout() {
-    if (!summary || !housePoolAllocations || !locationId) return;
+    if (!summary || !housePoolAllocations || !barResult || !locationId) return;
 
     // Support staff who earned tips on their own report account (e.g. the bar
     // pot). They're paid those tips as-is, on top of any tip-out or pool share.
     const supportReportTips = supportStaff.filter((s) => s.included && s.reportTipsCents > 0);
     const supportReportTipsCents = supportReportTips.reduce((sum, s) => sum + s.reportTipsCents, 0);
 
+    const barTipsCents = barResult.pots.reduce((sum, p) => sum + p.tipsCents, 0);
     const totalTipsCents =
-      summary.perServerBreakdown.reduce((sum, s) => sum + s.tipsEarned, 0) + supportReportTipsCents;
+      summary.perServerBreakdown.reduce((sum, s) => sum + s.tipsEarned, 0) + supportReportTipsCents + barTipsCents;
     const totalSalesCents = summary.perServerBreakdown.reduce((sum, s) => sum + s.sales, 0);
 
     const directTotals = getDirectTipOutTotals();
@@ -904,7 +1053,32 @@ export default function CalculateScreen() {
         });
       }
 
+      // Bar: the servers' bartender tip-out, then each bar pot, split by hours.
+      for (const a of barResult!.tipOutShares) {
+        if (a.calculatedAmount <= 0) continue;
+        rows.push({
+          shift_id: shiftId,
+          staff_id: a.staffId,
+          hours_worked: a.hoursWorked,
+          role_weight: 0,
+          calculated_amount: a.calculatedAmount,
+        });
+      }
+      for (const pot of barResult!.pots) {
+        for (const a of pot.shares) {
+          if (a.calculatedAmount <= 0) continue;
+          rows.push({
+            shift_id: shiftId,
+            staff_id: a.staffId,
+            hours_worked: a.hoursWorked,
+            role_weight: 0,
+            calculated_amount: a.calculatedAmount,
+          });
+        }
+      }
+
       for (const [role, totalAmount] of Object.entries(directTotals)) {
+        if (role === 'bartender') continue; // paid by hours above
         const recipients = supportStaff.filter(
           (s) => s.included && s.role === role && parseFloat(s.hoursWorked) > 0,
         );
@@ -1016,7 +1190,7 @@ export default function CalculateScreen() {
       const currentBalance = locBalance?.house_pool_balance ?? 0;
       const { error: balanceError } = await supabase
         .from('locations')
-        .update({ house_pool_balance: currentBalance + summary.totalHousePool })
+        .update({ house_pool_balance: currentBalance + summary.totalHousePool + barResult.toHouseCents })
         .eq('id', locationId);
       if (balanceError) {
         console.log('[SaveAndPayout] locations UPDATE error:', JSON.stringify(balanceError));
@@ -1040,6 +1214,9 @@ export default function CalculateScreen() {
       setActiveShiftId(null);
       setSummary(null);
       setHousePoolAllocations(null);
+      setBarResult(null);
+      setBarPots([]);
+      setBarHours({});
       setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
       setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
       setReportCheck(null);
@@ -1319,12 +1496,58 @@ export default function CalculateScreen() {
         )}
       </View>
 
-      {/* Support Staff */}
-      {!loadingStaff && supportStaff.length > 0 && (
+      {/* Bar: crews from the confirmed report, hours from Push */}
+      {barPots.length > 0 && (
+        <View style={styles.card}>
+          <Text style={styles.cardTitle}>Bar</Text>
+          <Text style={styles.cardSubtitle}>
+            Bar tips and the servers' bar tip-out are split by hours. Bartenders don't share the house pool.
+            {barToHousePct > 0 ? ` Each bar tips out ${barToHousePct}% of its sales to the house pool.` : ''}
+          </Text>
+          {barPots.map((p) => (
+            <View key={p.name} style={{ marginTop: 10 }}>
+              <View style={styles.staffRoleRow}>
+                <Text style={styles.staffName}>🍸 {p.name}</Text>
+                <Text style={styles.reportTipsNote}>  ${centsToDisplay(p.tipsCents)} tips</Text>
+              </View>
+              {p.staffIds.length === 0 && (
+                <Text style={[styles.staffRole, { color: AMBER }]}>
+                  No bartenders added. Reopen the report in Daily Report and add them.
+                </Text>
+              )}
+              {p.staffIds.map((id) => {
+                const person = directory.find((d) => d.id === id);
+                return (
+                  <View key={id} style={styles.staffRow}>
+                    <View style={styles.staffInfo}>
+                      <Text style={styles.staffName}>{person?.name ?? 'Unknown'}</Text>
+                      <View style={styles.staffRoleRow}>
+                        <Text style={styles.staffRole}>On {p.name}</Text>
+                        {pushFilledIds.has(id) && <Text style={styles.pushBadge}>Push</Text>}
+                      </View>
+                    </View>
+                    <TextInput
+                      style={[styles.hoursInput, pushFilledIds.has(id) && styles.hoursInputPush]}
+                      placeholder="hrs"
+                      placeholderTextColor={MUTED}
+                      value={barHours[id] ?? ''}
+                      onChangeText={(t) => updateBarHours(id, t)}
+                      keyboardType="decimal-pad"
+                    />
+                  </View>
+                );
+              })}
+            </View>
+          ))}
+        </View>
+      )}
+
+      {/* Support Staff (anyone on a bar tonight is listed under Bar instead) */}
+      {!loadingStaff && supportStaff.some((s) => !barCrewIds.has(s.id)) && (
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Support Staff</Text>
-          <Text style={styles.cardSubtitle}>Hours worked determines house pool share</Text>
-          {supportStaff.map((s, index) => (
+          <Text style={styles.cardSubtitle}>Hours worked determines house pool share. Bartenders switched on here share the servers' bar tip-out instead.</Text>
+          {supportStaff.filter((s) => !barCrewIds.has(s.id)).map((s, index) => (
             <View key={s.id}>
               {index > 0 && <View style={styles.divider} />}
               <View style={[styles.staffRow, !s.included && styles.mutedBlock]}>
@@ -1439,10 +1662,51 @@ export default function CalculateScreen() {
         </View>
       )}
 
-      {Object.keys(directTipOutTotals).length > 0 && (
+      {barResult && (barResult.tipOutCents > 0 || barResult.pots.length > 0) && (
+        <View style={styles.poolCard}>
+          <Text style={styles.poolCardTitle}>Bar</Text>
+          {barResult.pots.map((p) => (
+            <View key={p.name} style={{ marginBottom: 8 }}>
+              <View style={styles.poolRow}>
+                <Text style={styles.poolName}>🍸 {p.name} tips</Text>
+                <Text style={styles.poolAmount}>${centsToDisplay(p.tipsCents)}</Text>
+              </View>
+              {p.toHouseCents > 0 && (
+                <View style={styles.tipOutRow}>
+                  <Text style={styles.tipOutLabel}>→ To the house pool ({barToHousePct}% of bar sales)</Text>
+                  <Text style={styles.tipOutAmount}>−${centsToDisplay(p.toHouseCents)}</Text>
+                </View>
+              )}
+              {p.shares.map((a) => (
+                <View key={a.staffId} style={styles.poolRow}>
+                  <Text style={styles.poolMeta}>   {a.name} · {a.hoursWorked}h</Text>
+                  <Text style={styles.poolMeta}>${centsToDisplay(a.calculatedAmount)}</Text>
+                </View>
+              ))}
+            </View>
+          ))}
+          {barResult.tipOutCents > 0 && (
+            <View>
+              <View style={styles.divider} />
+              <View style={styles.poolRow}>
+                <Text style={styles.poolName}>Bar tip-out from servers</Text>
+                <Text style={styles.poolAmount}>${centsToDisplay(barResult.tipOutCents)}</Text>
+              </View>
+              {barResult.tipOutShares.map((a) => (
+                <View key={a.staffId} style={styles.poolRow}>
+                  <Text style={styles.poolMeta}>   {a.name} · {a.hoursWorked}h</Text>
+                  <Text style={styles.poolMeta}>${centsToDisplay(a.calculatedAmount)}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
+
+      {Object.keys(directTipOutTotals).some((role) => role !== 'bartender') && (
         <View style={styles.poolCard}>
           <Text style={styles.poolCardTitle}>Direct Tip-Outs</Text>
-          {Object.entries(directTipOutTotals).map(([role, amount], i) => (
+          {Object.entries(directTipOutTotals).filter(([role]) => role !== 'bartender').map(([role, amount], i) => (
             <View key={role}>
               {i > 0 && <View style={styles.divider} />}
               <View style={styles.poolRow}>
@@ -1456,12 +1720,12 @@ export default function CalculateScreen() {
         </View>
       )}
 
-      {summary.totalHousePool > 0 && (
+      {summary.totalHousePool + (barResult?.toHouseCents ?? 0) > 0 && (
         <View style={styles.poolCard}>
           <View style={styles.poolCardHeader}>
             <Text style={styles.poolCardTitle}>House Pool</Text>
             <Text style={styles.poolCardTotal}>
-              ${centsToDisplay(summary.totalHousePool)}
+              ${centsToDisplay(summary.totalHousePool + (barResult?.toHouseCents ?? 0))}
             </Text>
           </View>
           {housePoolAllocations.length === 0 ? (

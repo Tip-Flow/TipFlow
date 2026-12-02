@@ -57,6 +57,7 @@ const KIND_LABEL: Record<string, string> = {
   staff: '',
   manager_override: 'Manager override · not matched',
   delivery: 'Delivery · not matched',
+  bar: 'Bar · add everyone who worked it',
 };
 
 type UploadResult = {
@@ -150,6 +151,7 @@ type ReviewLine = {
   pos_employee_name: string;
   account_kind: string | null;
   staff_member_id: string | null;
+  bar_staff_ids: string[] | null;
   net_sales_cents: number;
   comps_cents: number;
   card_tips_cents: number;
@@ -294,6 +296,14 @@ export default function ReportsScreen() {
     callReview({ action: 'match', report_id: review.report.id, pos_employee_key: key, staff_member_id: staffId });
   }
 
+  // Bar accounts take a list: everyone who worked that bar tonight.
+  function setBarStaff(key: string, ids: string[]) {
+    if (!review) return;
+    setOpenKey(null);
+    setSearch('');
+    callReview({ action: 'bar_staff', report_id: review.report.id, pos_employee_key: key, staff_member_ids: ids });
+  }
+
   function confirmReport() {
     if (!review) return;
     const people = review.lines.filter((l) => (l.account_kind ?? 'staff') === 'staff');
@@ -304,6 +314,11 @@ export default function ReportsScreen() {
     const mustMatch = people.filter((l) => !l.staff_member_id && hasMoney(l));
     if (mustMatch.length > 0) {
       setReviewError(`Match these accounts first. They have sales or tips: ${mustMatch.map((l) => l.pos_employee_name).join(', ')}.`);
+      return;
+    }
+    const emptyBars = review.lines.filter((l) => l.account_kind === 'bar' && !(l.bar_staff_ids ?? []).length && hasMoney(l));
+    if (emptyBars.length > 0) {
+      setReviewError(`Add at least one bartender to: ${emptyBars.map((l) => l.pos_employee_name).join(', ')}.`);
       return;
     }
 
@@ -505,7 +520,11 @@ export default function ReportsScreen() {
               const matched = l.staff_member_id ? staffById.get(l.staff_member_id) : null;
               const open = openKey === l.pos_employee_key;
               const q = search.trim().toLowerCase();
-              const options = review.staff.filter((st) => !q || st.name.toLowerCase().includes(q)).slice(0, 8);
+              const barIds = l.bar_staff_ids ?? [];
+              const options = review.staff
+                .filter((st) => !(kind === 'bar' && barIds.includes(st.id)))
+                .filter((st) => !q || st.name.toLowerCase().includes(q))
+                .slice(0, 8);
               return (
                 <View key={l.pos_employee_key} style={s.tr}>
                   <View style={s.trTop}>
@@ -526,6 +545,33 @@ export default function ReportsScreen() {
                       {kind === 'staff' && matched && !namesLookAlike(l.pos_employee_name, matched.name) && (
                         <Text style={s.mismatch}>⚠ Check this match. The names don't look alike.</Text>
                       )}
+                      {kind === 'bar' && (
+                        <View style={s.barChips}>
+                          {barIds.map((id) => (
+                            <Pressable
+                              key={id}
+                              style={s.barChip}
+                              disabled={isConfirmed || reviewBusy}
+                              onPress={() => setBarStaff(l.pos_employee_key, barIds.filter((x) => x !== id))}
+                            >
+                              <Text style={s.barChipText}>
+                                {staffById.get(id)?.name ?? 'Unknown'}{isConfirmed ? '' : '  ×'}
+                              </Text>
+                            </Pressable>
+                          ))}
+                          {!isConfirmed && (
+                            <Pressable
+                              disabled={reviewBusy}
+                              onPress={() => { setOpenKey(open ? null : l.pos_employee_key); setSearch(''); }}
+                            >
+                              <Text style={s.unmatched}>+ Add bartender</Text>
+                            </Pressable>
+                          )}
+                        </View>
+                      )}
+                      {kind === 'bar' && barIds.length === 0 && (l.card_tips_cents + l.cash_tips_cents) !== 0 && (
+                        <Text style={s.mismatch}>⚠ Add everyone who worked this bar. Push hours split its tips.</Text>
+                      )}
                     </View>
                     <Text style={[s.td, s.colNum]}>{money(l.net_sales_cents)}</Text>
                     <Text style={[s.td, s.colNum]}>{money(l.card_tips_cents + l.cash_tips_cents)}</Text>
@@ -543,15 +589,23 @@ export default function ReportsScreen() {
                         autoFocus
                       />
                       {options.map((st) => (
-                        <Pressable key={st.id} style={s.option} onPress={() => chooseStaff(l.pos_employee_key, st.id)}>
+                        <Pressable
+                          key={st.id}
+                          style={s.option}
+                          onPress={() => kind === 'bar'
+                            ? setBarStaff(l.pos_employee_key, [...barIds, st.id])
+                            : chooseStaff(l.pos_employee_key, st.id)}
+                        >
                           <Text style={s.optionText}>{st.name}</Text>
                           <Text style={s.kind}>{st.role}</Text>
                         </Pressable>
                       ))}
                       {options.length === 0 && <Text style={s.kind}>No staff match that search.</Text>}
-                      <Pressable style={s.option} onPress={() => chooseStaff(l.pos_employee_key, null)}>
-                        <Text style={s.unmatched}>Leave unmatched (e.g. a shared terminal)</Text>
-                      </Pressable>
+                      {kind !== 'bar' && (
+                        <Pressable style={s.option} onPress={() => chooseStaff(l.pos_employee_key, null)}>
+                          <Text style={s.unmatched}>Leave unmatched (e.g. a shared terminal)</Text>
+                        </Pressable>
+                      )}
                     </View>
                   )}
                 </View>
@@ -629,6 +683,9 @@ const s = StyleSheet.create({
   kind: { fontSize: 11, color: '#9ca3af' },
   matched: { fontSize: 13, color: '#4ade80', fontWeight: '600' },
   unmatched: { fontSize: 13, color: '#93a8f4', fontWeight: '600' },
+  barChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, alignItems: 'center', marginTop: 2 },
+  barChip: { backgroundColor: '#14532d', borderRadius: 999, paddingVertical: 3, paddingHorizontal: 10 },
+  barChipText: { fontSize: 12, color: '#4ade80', fontWeight: '600' },
   mismatch: { fontSize: 12, color: '#f59e0b', fontWeight: '700', marginTop: 2 },
   picker: { backgroundColor: '#0b0f0e', borderRadius: 8, padding: 8, gap: 4 },
   option: { paddingVertical: 8, paddingHorizontal: 8, borderRadius: 6, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },

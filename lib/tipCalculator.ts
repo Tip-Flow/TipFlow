@@ -210,3 +210,59 @@ export function calculateShiftSummary(
 
   return { perServerBreakdown, totalHousePool, totalTipOuts, totalTipsKept };
 }
+
+// ─── Bar ──────────────────────────────────────────────────────────────────────
+
+export interface CrewMember {
+  staffId: string;
+  name: string;
+  hours: number;
+}
+
+/** Split an amount between people by their hours, to the exact cent. */
+export function splitByHours(totalCents: number, people: CrewMember[]): HousePoolAllocation[] {
+  return calculateHousePool(
+    totalCents,
+    people.map((p) => ({
+      staffId: p.staffId,
+      name: p.name,
+      distribution_type: 'points' as const,
+      points_per_hour: 1,
+      hours_worked: p.hours,
+    })),
+  );
+}
+
+export interface BarPotInput {
+  name: string;       // e.g. 'AM BAR'
+  salesCents: number; // the bar account's own sales
+  tipsCents: number;  // the bar account's tips
+  crew: CrewMember[]; // everyone who worked that bar, with their hours
+}
+
+export interface BarPotResult {
+  name: string;
+  tipsCents: number;
+  toHouseCents: number; // the bar's tip-out to the house pool
+  netCents: number;     // what the bartenders share
+  shares: HousePoolAllocation[];
+}
+
+/**
+ * Each bar pot tips out a % of the bar's own sales to the house pool (never
+ * more than its tips), then the rest is split by hours among that bar's crew.
+ */
+export function calculateBarPots(pots: BarPotInput[], barToHousePct: number): BarPotResult[] {
+  return pots.map((p) => {
+    const tips = Math.max(0, p.tipsCents);
+    const toHouse = Math.min(tips, Math.round(Math.max(0, p.salesCents) * (barToHousePct / 100)));
+    const net = tips - toHouse;
+    return {
+      name: p.name,
+      tipsCents: tips,
+      toHouseCents: toHouse,
+      netCents: net,
+      shares: splitByHours(net, p.crew),
+    };
+  });
+}

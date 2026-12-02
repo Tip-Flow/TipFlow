@@ -32,7 +32,7 @@ Deno.serve(async (req: Request) => {
     });
 
   try {
-    let body: { action?: unknown; report_id?: unknown; location_id?: unknown; pos_employee_key?: unknown; staff_member_id?: unknown };
+    let body: { action?: unknown; report_id?: unknown; location_id?: unknown; pos_employee_key?: unknown; staff_member_id?: unknown; staff_member_ids?: unknown };
     try {
       body = await req.json();
     } catch {
@@ -40,7 +40,7 @@ Deno.serve(async (req: Request) => {
     }
     const action = String(body.action ?? '');
     const reportId = typeof body.report_id === 'string' ? body.report_id : '';
-    if (!['get', 'match', 'confirm', 'reopen', 'list'].includes(action)) throw new HttpError(400, 'Unknown action');
+    if (!['get', 'match', 'bar_staff', 'confirm', 'reopen', 'list'].includes(action)) throw new HttpError(400, 'Unknown action');
     const listLocationId = typeof body.location_id === 'string' ? body.location_id : '';
     if (action === 'list') {
       if (!UUID_RE.test(listLocationId)) throw new HttpError(400, 'location_id is required');
@@ -120,7 +120,9 @@ Deno.serve(async (req: Request) => {
       if (lineErr) throw new Error(`line lookup failed: ${lineErr.message}`);
       if (!line) throw new HttpError(404, 'Account not found on this report');
       if (line.account_kind && line.account_kind !== 'staff') {
-        throw new HttpError(400, 'Delivery and manager-override accounts are not matched to staff');
+        throw new HttpError(400, line.account_kind === 'bar'
+          ? 'Bar accounts take a list of bartenders, not one match'
+          : 'Delivery and manager-override accounts are not matched to staff');
       }
 
       if (staffId) {
@@ -158,6 +160,44 @@ Deno.serve(async (req: Request) => {
       console.log('[review-pos-report] match | report', reportId, '| line', line.id, '| matched', !!staffId);
     }
 
+    // ── bar_staff: everyone who worked a bar account (AM BAR, PM BAR) tonight ──
+    if (action === 'bar_staff') {
+      if (report.status === 'confirmed') throw new HttpError(409, 'Reopen this report before changing bartenders');
+      const key = typeof body.pos_employee_key === 'string' ? body.pos_employee_key : '';
+      if (!key) throw new HttpError(400, 'pos_employee_key is required');
+      const rawIds = Array.isArray(body.staff_member_ids) ? body.staff_member_ids : null;
+      if (!rawIds) throw new HttpError(400, 'staff_member_ids must be a list');
+      const ids = [...new Set(rawIds.map((v) => String(v)))];
+      if (ids.length > 30 || ids.some((id) => !UUID_RE.test(id))) throw new HttpError(400, 'Invalid staff list');
+
+      const { data: line, error: lineErr } = await admin
+        .from('pos_report_lines')
+        .select('id, account_kind')
+        .eq('report_id', reportId)
+        .eq('pos_employee_key', key)
+        .maybeSingle();
+      if (lineErr) throw new Error(`line lookup failed: ${lineErr.message}`);
+      if (!line) throw new HttpError(404, 'Account not found on this report');
+      if (line.account_kind !== 'bar') throw new HttpError(400, 'Only bar accounts take a list of bartenders');
+
+      if (ids.length) {
+        const { data: found, error: staffErr } = await admin
+          .from('staff_members')
+          .select('id')
+          .eq('location_id', locationId)
+          .in('id', ids);
+        if (staffErr) throw new Error(`staff lookup failed: ${staffErr.message}`);
+        if ((found ?? []).length !== ids.length) throw new HttpError(404, 'Staff member not found at this location');
+      }
+
+      const { error: updErr } = await admin
+        .from('pos_report_lines')
+        .update({ bar_staff_ids: ids })
+        .eq('id', line.id);
+      if (updErr) throw new Error(`updating bartenders failed: ${updErr.message}`);
+      console.log('[review-pos-report] bar_staff | report', reportId, '| line', line.id, '| count', ids.length);
+    }
+
     // ── confirm ──────────────────────────────────────────────────────────────
     if (action === 'confirm') {
       if (report.status === 'confirmed') throw new HttpError(409, 'This report is already confirmed');
@@ -170,17 +210,20 @@ Deno.serve(async (req: Request) => {
       // not tipped out). Manager-override and delivery accounts are exempt.
       const { data: openLines, error: openErr } = await admin
         .from('pos_report_lines')
-        .select('pos_employee_name, account_kind, net_sales_cents, card_tips_cents, cash_tips_cents')
+        .select('pos_employee_name, account_kind, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents')
         .eq('report_id', reportId)
         .is('staff_member_id', null);
       if (openErr) throw new Error(`unmatched check failed: ${openErr.message}`);
+      const hasMoney = (l: { net_sales_cents: number | null; card_tips_cents: number | null; cash_tips_cents: number | null }) =>
+        (l.net_sales_cents ?? 0) !== 0 || (l.card_tips_cents ?? 0) !== 0 || (l.cash_tips_cents ?? 0) !== 0;
       const mustMatch = (openLines ?? []).filter((l) =>
-        (l.account_kind ?? 'staff') === 'staff' &&
-        ((l.net_sales_cents ?? 0) !== 0 || (l.card_tips_cents ?? 0) !== 0 || (l.cash_tips_cents ?? 0) !== 0));
+        (((l.account_kind ?? 'staff') === 'staff') ||
+          (l.account_kind === 'bar' && (l.bar_staff_ids ?? []).length === 0)) &&
+        hasMoney(l));
       if (mustMatch.length > 0) {
         throw new HttpError(
           409,
-          `Match these accounts first. They have sales or tips: ${mustMatch.map((l) => l.pos_employee_name).join(', ')}.`,
+          `Match these accounts first (bars need at least one bartender). They have sales or tips: ${mustMatch.map((l) => l.pos_employee_name).join(', ')}.`,
         );
       }
 
@@ -215,7 +258,7 @@ Deno.serve(async (req: Request) => {
         .select('id, business_date, status, report_totals, review_notes, file_type, confirmed_at')
         .eq('id', reportId).single(),
       admin.from('pos_report_lines')
-        .select('pos_employee_key, pos_employee_name, account_kind, staff_member_id, net_sales_cents, comps_cents, card_tips_cents, cash_tips_cents, cash_due_cents')
+        .select('pos_employee_key, pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, comps_cents, card_tips_cents, cash_tips_cents, cash_due_cents')
         .eq('report_id', reportId),
       admin.from('staff_members')
         .select('id, name, role')

@@ -16,7 +16,7 @@ export interface CashoutAccount {
   seq: number;
   name: string;
   key: string;               // Squirrel account id, used to match to Mise staff
-  kind: 'staff' | 'manager_override' | 'delivery';
+  kind: 'staff' | 'manager_override' | 'delivery' | 'bar';
   grossCents: number;        // everything tendered, tips included
   netSalesCents: number;     // gross minus tips (as Squirrel reports it; comps included)
   compsCents: number;        // PROMO / MEAL / QSA lines (included in netSales)
@@ -127,7 +127,7 @@ export function parseSquirrelCashout(rows: unknown[][]): CashoutResult {
       if (h) {
         cur = {
           seq: h.seq, name: h.name, key: h.key,
-          kind: /\bMOD$/i.test(h.name) ? 'manager_override' : 'staff',
+          kind: /\bMOD$/i.test(h.name) ? 'manager_override' : /\bBAR\b/i.test(h.name) ? 'bar' : 'staff',
           grossCents: 0, netSalesCents: 0, compsCents: 0, tipsCents: 0,
           cashDueCents: null, checkCount: null, tenders: {},
         };
@@ -192,7 +192,7 @@ export function parseSquirrelCashout(rows: unknown[][]): CashoutResult {
     warnings.push(`Sales don't add up: accounts total ${(sumNet / 100).toFixed(2)}, report total ${(totalNet / 100).toFixed(2)}.`);
   }
   for (const a of accounts) {
-    if (a.kind === 'staff' && a.grossCents !== 0 && a.grossCents - a.tipsCents !== a.netSalesCents) {
+    if ((a.kind === 'staff' || a.kind === 'bar') && a.grossCents !== 0 && a.grossCents - a.tipsCents !== a.netSalesCents) {
       warnings.push(`${a.name}: sales minus tips doesn't match the subtotal.`);
     }
   }

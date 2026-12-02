@@ -78,18 +78,49 @@ Deno.serve(async (req: Request) => {
     if (repErr) throw new Error(`report lookup failed: ${repErr.message}`);
     if (!report) {
       console.log('[get-pos-report-lines] location', locationId, '| date', date, '| no confirmed report');
-      return respond({ report_id: null, lines: [] });
+      return respond({ report_id: null, lines: [], bar_pots: [], bar_to_house_pct: 0 });
     }
 
-    const { data: lines, error: linesErr } = await admin
+    const { data: rows, error: linesErr } = await admin
       .from('pos_report_lines')
-      .select('staff_member_id, net_sales_cents, card_tips_cents, cash_tips_cents')
-      .eq('report_id', report.id)
-      .not('staff_member_id', 'is', null);
+      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents')
+      .eq('report_id', report.id);
     if (linesErr) throw new Error(`lines lookup failed: ${linesErr.message}`);
 
-    console.log('[get-pos-report-lines] location', locationId, '| date', date, '| report', report.id, '| lines', lines?.length ?? 0);
-    return respond({ report_id: report.id, lines: lines ?? [] });
+    // People: accounts matched to one staff member.
+    const lines = (rows ?? [])
+      .filter((r) => r.account_kind !== 'bar' && r.staff_member_id)
+      .map((r) => ({
+        staff_member_id: r.staff_member_id,
+        net_sales_cents: r.net_sales_cents,
+        card_tips_cents: r.card_tips_cents,
+        cash_tips_cents: r.cash_tips_cents,
+      }));
+
+    // Bar pots: shared accounts, split in Calculate among that night's bartenders.
+    const barPots = (rows ?? [])
+      .filter((r) => r.account_kind === 'bar')
+      .map((r) => ({
+        name: r.pos_employee_name,
+        staff_ids: r.bar_staff_ids ?? [],
+        net_sales_cents: r.net_sales_cents ?? 0,
+        tips_cents: (r.card_tips_cents ?? 0) + (r.cash_tips_cents ?? 0),
+      }));
+
+    // The location's bar tip-out to the house pool (% of the bar's own sales).
+    const { data: loc } = await admin
+      .from('locations')
+      .select('bar_to_house_pct')
+      .eq('id', locationId)
+      .maybeSingle();
+
+    console.log('[get-pos-report-lines] location', locationId, '| date', date, '| report', report.id, '| lines', lines.length, '| bar pots', barPots.length);
+    return respond({
+      report_id: report.id,
+      lines,
+      bar_pots: barPots,
+      bar_to_house_pct: Number(loc?.bar_to_house_pct ?? 0),
+    });
 
   } catch (err: unknown) {
     const status = err instanceof HttpError ? err.status : 500;
