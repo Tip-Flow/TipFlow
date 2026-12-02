@@ -73,6 +73,11 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(409, 'Calculate and save this shift before paying it.');
     }
 
+    // Mise's own check first: anything not backed by the confirmed report or
+    // Push, and not already approved, is held for the regional manager.
+    const { error: verifyErr } = await admin.rpc('verify_shift_payouts', { p_shift_id: shiftId, p_apply: true });
+    if (verifyErr) throw new Error(`payout check failed: ${verifyErr.message}`);
+
     const { data: allocs, error: allocErr } = await admin
       .from('tip_allocations')
       .select(ALLOC_SELECT)

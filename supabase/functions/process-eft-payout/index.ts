@@ -82,6 +82,13 @@ async function loadAllocationTarget(admin: any, id: string): Promise<Target> {
     .eq('id', id)
     .single();
   if (error || !a) throw new Error('Tip allocation not found');
+  // Mise's own check (same as pay-shift), the last gate before money moves.
+  if (!a.paid_at && !a.approval_status) {
+    const { error: vErr } = await admin.rpc('verify_shift_payouts', { p_shift_id: a.shift_id, p_apply: true });
+    if (vErr) throw new Error('Could not check this payout. Try again.');
+    const { data: again } = await admin.from('tip_allocations').select('approval_status').eq('id', id).single();
+    a.approval_status = again?.approval_status ?? a.approval_status;
+  }
   if (!a.paid_at && a.approval_status === 'pending') throw new Error('This payout is waiting for approval');
   if (!a.paid_at && a.approval_status === 'declined') throw new Error('This payout was declined and will not be paid');
   const { data: shift } = await admin
