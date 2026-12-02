@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
+import { TipRulesEditor } from '../../components/TipRulesEditor';
 import { useFocusEffect } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 
@@ -356,6 +357,11 @@ export default function LocationDetail() {
         </View>
 
         {/* Recent shifts */}
+        {/* Tip-out rules: owners and regional managers set them here */}
+        <View style={styles.section}>
+          <TipRulesEditor locationId={locationId ?? null} />
+        </View>
+
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>RECENT SHIFTS</Text>
           <View style={styles.card}>

@@ -522,6 +522,8 @@ export default function ReportsScreen() {
               const q = search.trim().toLowerCase();
               const barIds = l.bar_staff_ids ?? [];
               const options = review.staff
+                .slice()
+                .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
                 .filter((st) => !(kind === 'bar' && barIds.includes(st.id)))
                 .filter((st) => !q || st.name.toLowerCase().includes(q))
                 .slice(0, 8);
@@ -547,7 +549,9 @@ export default function ReportsScreen() {
                       )}
                       {kind === 'bar' && (
                         <View style={s.barChips}>
-                          {barIds.map((id) => (
+                          {[...barIds]
+                            .sort((a, b) => (staffById.get(a)?.name ?? '').localeCompare(staffById.get(b)?.name ?? '', undefined, { sensitivity: 'base' }))
+                            .map((id) => (
                             <Pressable
                               key={id}
                               style={s.barChip}

@@ -22,16 +22,16 @@ import { supabase } from '@/lib/supabase';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import {
   calculateShiftSummary,
-  calculateHousePool,
   calculateBarPots,
   splitByHours,
+  splitEqually,
   TipOutRule,
-  HousePoolStaff,
   ShiftSummaryResult,
   HousePoolAllocation,
   BarPotResult,
   CrewMember,
 } from '@/lib/tipCalculator';
+import { DEFAULT_TIP_RULES, describeTipRule, TipRule, TipReceiver } from '@/lib/tipRules';
 
 // ─── Palette ──────────────────────────────────────────────────────────────────
 const BG = '#09100e';
@@ -52,12 +52,18 @@ const COL_TIPS  = 80;
 const COL_HOURS = 70;
 const COL_ON    = 56;
 
-// ─── Default tip-out rules ────────────────────────────────────────────────────
-const DEFAULT_TIP_OUT_RULES: TipOutRule[] = [
-  { role: 'bartender', percentage: 1.5, distribution: 'direct' },
-  { role: 'runner',    percentage: 1.0, distribution: 'house_pool' },
-  { role: 'host',      percentage: 0.5, distribution: 'house_pool' },
-];
+// ─── Tip-out rules ────────────────────────────────────────────────────────────
+// Set per location by the owner or regional manager (Settings → Tip Out).
+// The rules in force on the shift's date are loaded with the shift.
+function serverTipOutRules(rules: TipRule[]): TipOutRule[] {
+  return rules
+    .filter((r) => r.giver === 'servers' && r.percent > 0)
+    .map((r) => ({
+      role: r.receiver === 'bar' ? 'bartender' : r.receiver,
+      percentage: r.percent,
+      distribution: r.receiver === 'house_pool' ? 'house_pool' : 'direct',
+    }));
+}
 
 const ROLE_LABELS: Record<string, string> = {
   server:    'Server',
@@ -65,6 +71,7 @@ const ROLE_LABELS: Record<string, string> = {
   runner:    'Runner',
   host:      'Host',
   kitchen:   'Kitchen',
+  house_pool: 'House pool',
 };
 
 const ROLE_EMOJIS: Record<string, string> = {
@@ -119,6 +126,9 @@ interface BarPot {
 
 interface BarResult {
   pots: BarPotResult[];
+  poolCents: number;                  // the whole house pool (servers + bars)
+  kitchenCents: number;               // everything tipped out to the kitchen
+  kitchenShares: HousePoolAllocation[];
   toHouseCents: number;               // all bars' tip-out to the house pool
   tipOutCents: number;                // servers' bartender tip-out
   tipOutShares: HousePoolAllocation[]; // that tip-out, split by hours
@@ -148,6 +158,11 @@ function dollarsToCents(dollars: string): number {
 function formatDate(dateStr: string): string {
   const d = new Date(dateStr + 'T00:00:00');
   return d.toLocaleDateString('en-CA', { month: 'short', day: 'numeric' });
+}
+
+// A–Z by name, ignoring capitals and accents.
+function byName(a: { name: string }, b: { name: string }): number {
+  return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
 }
 
 function normalizeName(name: string): string {
@@ -278,7 +293,8 @@ export default function CalculateScreen() {
   // Every staff member at the location (any role), for bar crews.
   const [directory, setDirectory] = useState<Array<{ id: string; name: string; role: string }>>([]);
   const [barPots, setBarPots] = useState<BarPot[]>([]);
-  const [barToHousePct, setBarToHousePct] = useState(0);
+  const [tipRules, setTipRules] = useState<TipRule[]>(DEFAULT_TIP_RULES);
+  const [rulesInfo, setRulesInfo] = useState('Default rules (not set yet)');
   const [barHours, setBarHours] = useState<Record<string, string>>({});
   const [barResult, setBarResult] = useState<BarResult | null>(null);
 
@@ -339,7 +355,7 @@ export default function CalculateScreen() {
           .order('name');
         if (error) throw error;
 
-        const all = staffData ?? [];
+        const all = (staffData ?? []).slice().sort(byName);
         setDirectory(all.map((s) => ({ id: s.id, name: s.name, role: s.role?.toLowerCase() ?? '' })));
 
         // Process Push labour cache and build hoursMap keyed by staff_member_id.
@@ -696,8 +712,20 @@ export default function CalculateScreen() {
       // Only confirmed reports are returned, and only staff matched to Mise.
       const reportMap: Record<string, { salesCents: number; tipsCents: number }> = {};
       let pots: BarPot[] = [];
-      let toHousePct = 0;
       if (locationId) {
+        // The tip-out rules in force on this shift's date.
+        try {
+          const { data: tr, error: trErr } = await supabase.functions.invoke('tip-rules', {
+            body: { action: 'get', location_id: locationId, date: shift.date },
+          });
+          if (trErr) throw trErr;
+          setTipRules((tr?.rules ?? DEFAULT_TIP_RULES) as TipRule[]);
+          setRulesInfo(tr?.is_default ? 'Default rules (not set yet)' : `Rules from ${formatDate(String(tr?.effective_from))}`);
+        } catch (trErr) {
+          console.warn('[Calculate] could not load tip rules:', trErr instanceof Error ? trErr.message : String(trErr));
+          setTipRules(DEFAULT_TIP_RULES);
+          setRulesInfo('Default rules (could not load the saved rules)');
+        }
         try {
           const { data: rep } = await supabase.functions.invoke('get-pos-report-lines', {
             body: { location_id: locationId, date: shift.date },
@@ -724,7 +752,6 @@ export default function CalculateScreen() {
             salesCents: p.net_sales_cents ?? 0,
             tipsCents: p.tips_cents ?? 0,
           }));
-          toHousePct = Number(rep?.bar_to_house_pct ?? 0) || 0;
         } catch (repErr) {
           console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
         }
@@ -749,7 +776,6 @@ export default function CalculateScreen() {
       // unless the report has their own server account.
       const crewIds = new Set(pots.flatMap((p) => p.staffIds));
       setBarPots(pots);
-      setBarToHousePct(toHousePct);
       const crewHours: Record<string, string> = {};
       for (const id of crewIds) {
         if (hoursMap[id] !== undefined) crewHours[id] = String(hoursMap[id]);
@@ -879,7 +905,7 @@ export default function CalculateScreen() {
       );
       return;
     }
-    if (crew.length === 0 && DEFAULT_TIP_OUT_RULES.some((r) => r.role === 'bartender' && r.percentage > 0)) {
+    if (crew.length === 0 && tipRules.some((r) => r.giver === 'servers' && r.receiver === 'bar' && r.percent > 0)) {
       showAlert(
         'No bartenders on this shift',
         "The servers' bar tip-out would go to nobody. Add the bartenders to the bar in Daily Report, or switch on a bartender below.",
@@ -942,7 +968,11 @@ export default function CalculateScreen() {
         hoursWorked: parseFloat(s.hoursWorked),
       }));
 
-      const newSummary = calculateShiftSummary(serverInputs, DEFAULT_TIP_OUT_RULES);
+      const newSummary = calculateShiftSummary(serverInputs, serverTipOutRules(tipRules));
+      const splitOf = (receiver: TipReceiver) =>
+        tipRules.find((r) => r.receiver === receiver)?.split ?? 'hours';
+      const split = (receiver: TipReceiver, cents: number, people: CrewMember[]) =>
+        splitOf(receiver) === 'equal' ? splitEqually(cents, people) : splitByHours(cents, people);
 
       // Bar: each pot tips out to the house, the rest split by hours among
       // that bar's crew; the servers' bartender tip-out is split by hours
@@ -955,41 +985,75 @@ export default function CalculateScreen() {
           tipsCents: p.tipsCents,
           crew: crew.filter((c) => p.staffIds.includes(c.staffId)),
         })),
-        barToHousePct,
+        tipRules
+          .filter((r) => r.giver === 'bar' && r.percent > 0)
+          .map((r) => ({ receiver: r.receiver, percent: r.percent })),
       );
       const toHouseCents = pots.reduce((sum, p) => sum + p.toHouseCents, 0);
+      const serverToKitchen = newSummary.perServerBreakdown.reduce(
+        (sum, s) => sum + s.directTipOuts.filter((t) => t.role === 'kitchen').reduce((t, x) => t + x.amount, 0),
+        0,
+      );
+      const barToKitchen = pots.reduce(
+        (sum, p) => sum + p.outs.filter((o) => o.receiver === 'kitchen').reduce((t, o) => t + o.cents, 0),
+        0,
+      );
+      const kitchenCents = serverToKitchen + barToKitchen;
+      const hasKitchenRule = tipRules.some((r) => r.receiver === 'kitchen' && r.percent > 0);
       const tipOutCents = newSummary.perServerBreakdown.reduce(
         (sum, s) => sum + s.directTipOuts.filter((t) => t.role === 'bartender').reduce((t, x) => t + x.amount, 0),
         0,
       );
       const crewIds = new Set(crew.map((c) => c.staffId));
 
+      // Kitchen staff get the kitchen's own share when a rule pays the
+      // kitchen; otherwise they're part of the house pool as before.
+      const kitchenCrew: CrewMember[] = hasKitchenRule
+        ? supportStaff
+            .filter((s) => s.included && parseFloat(s.hoursWorked) > 0 && s.role === 'kitchen' && !crewIds.has(s.id))
+            .map((s) => ({ staffId: s.id, name: s.name, hours: parseFloat(s.hoursWorked) }))
+        : [];
+      if (kitchenCents > 0 && kitchenCrew.length === 0) {
+        showAlert(
+          'Nobody to receive the kitchen tip-out',
+          `The kitchen tip-out is $${centsToDisplay(kitchenCents)}, but no kitchen staff are switched on with hours. Switch them on below.`,
+        );
+        return;
+      }
+
       const activeSupport = supportStaff.filter(
-        (s) => s.included && parseFloat(s.hoursWorked) > 0 && s.role !== 'bartender' && !crewIds.has(s.id),
+        (s) => s.included && parseFloat(s.hoursWorked) > 0 && s.role !== 'bartender' && !crewIds.has(s.id) &&
+          !(hasKitchenRule && s.role === 'kitchen'),
       );
-      const poolRoles: HousePoolStaff[] = activeSupport.map((s) => ({
+      const poolPeople: CrewMember[] = activeSupport.map((s) => ({
         staffId: s.id,
         name: s.name,
-        distribution_type: 'points',
-        points_per_hour: 1,
-        hours_worked: parseFloat(s.hoursWorked),
+        hours: parseFloat(s.hoursWorked),
       }));
       const poolTotal = newSummary.totalHousePool + toHouseCents;
-      if (poolTotal > 0 && poolRoles.length === 0) {
+      if (poolTotal > 0 && poolPeople.length === 0) {
         showAlert(
           'Nobody to receive the house pool',
           `The house pool is $${centsToDisplay(poolTotal)}, but no support staff (runners, hosts, kitchen) are switched on with hours. Switch them on below.`,
         );
         return;
       }
-      const newPoolAllocations = calculateHousePool(poolTotal, poolRoles);
+      const newPoolAllocations = split('house_pool', poolTotal, poolPeople);
 
       console.log('[Calculate] results summary:', JSON.stringify(newSummary));
       console.log('[Calculate] housePool allocations:', JSON.stringify(newPoolAllocations));
 
       setSummary(newSummary);
       setHousePoolAllocations(newPoolAllocations);
-      setBarResult({ pots, toHouseCents, tipOutCents, tipOutShares: splitByHours(tipOutCents, crew) });
+      setBarResult({
+        pots,
+        poolCents: poolTotal,
+        kitchenCents,
+        kitchenShares: split('kitchen', kitchenCents, kitchenCrew),
+        toHouseCents,
+        tipOutCents,
+        tipOutShares: split('bar', tipOutCents, crew),
+      });
     } catch (err: unknown) {
       showAlert('Calculation error', err instanceof Error ? err.message : String(err));
     }
@@ -1077,8 +1141,19 @@ export default function CalculateScreen() {
         }
       }
 
+      for (const a of barResult!.kitchenShares) {
+        if (a.calculatedAmount <= 0) continue;
+        rows.push({
+          shift_id: shiftId,
+          staff_id: a.staffId,
+          hours_worked: a.hoursWorked,
+          role_weight: 0,
+          calculated_amount: a.calculatedAmount,
+        });
+      }
+
       for (const [role, totalAmount] of Object.entries(directTotals)) {
-        if (role === 'bartender') continue; // paid by hours above
+        if (role === 'bartender' || role === 'kitchen') continue; // paid above
         const recipients = supportStaff.filter(
           (s) => s.included && s.role === role && parseFloat(s.hoursWorked) > 0,
         );
@@ -1190,7 +1265,7 @@ export default function CalculateScreen() {
       const currentBalance = locBalance?.house_pool_balance ?? 0;
       const { error: balanceError } = await supabase
         .from('locations')
-        .update({ house_pool_balance: currentBalance + summary.totalHousePool + barResult.toHouseCents })
+        .update({ house_pool_balance: currentBalance + barResult.poolCents })
         .eq('id', locationId);
       if (balanceError) {
         console.log('[SaveAndPayout] locations UPDATE error:', JSON.stringify(balanceError));
@@ -1360,31 +1435,19 @@ export default function CalculateScreen() {
         </View>
       )}
 
-      {/* Tip-out rules */}
+      {/* Tip-out rules (view only: set by the owner or regional manager) */}
       <View style={styles.card}>
         <Text style={styles.cardTitle}>Tip-Out Rules</Text>
-        {DEFAULT_TIP_OUT_RULES.map((rule, i) => (
-          <View key={rule.role}>
+        <Text style={styles.cardSubtitle}>{rulesInfo}</Text>
+        {tipRules.filter((r) => r.percent > 0).map((rule, i) => (
+          <View key={`${rule.giver}-${rule.receiver}`}>
             {i > 0 && <View style={styles.divider} />}
-            <View style={styles.ruleRow}>
-              <Text style={styles.ruleRole}>
-                {ROLE_EMOJIS[rule.role] ?? ''} {ROLE_LABELS[rule.role] ?? rule.role}
-              </Text>
-              <Text style={styles.rulePct}>{rule.percentage}% of sales</Text>
-              <View style={[
-                styles.ruleBadge,
-                rule.distribution === 'direct' ? styles.badgeTeal : styles.badgeAmber,
-              ]}>
-                <Text style={[
-                  styles.ruleBadgeText,
-                  rule.distribution === 'direct' ? styles.badgeTealText : styles.badgeAmberText,
-                ]}>
-                  {rule.distribution === 'direct' ? 'direct' : 'pool'}
-                </Text>
-              </View>
-            </View>
+            <Text style={[styles.staffRole, { paddingVertical: 8, paddingHorizontal: 16 }]}>{describeTipRule(rule)}</Text>
           </View>
         ))}
+        <Text style={[styles.staffRole, { marginTop: 6, paddingHorizontal: 16, paddingBottom: 12, color: AMBER }]}>
+          If this needs to be adjusted, please reach out to your regional manager.
+        </Text>
       </View>
 
       {/* Shift Details */}
@@ -1502,20 +1565,25 @@ export default function CalculateScreen() {
           <Text style={styles.cardTitle}>Bar</Text>
           <Text style={styles.cardSubtitle}>
             Bar tips and the servers' bar tip-out are split by hours. Bartenders don't share the house pool.
-            {barToHousePct > 0 ? ` Each bar tips out ${barToHousePct}% of its sales to the house pool.` : ''}
+            {tipRules.filter((r) => r.giver === 'bar' && r.percent > 0).map((r) => ` ${describeTipRule(r)}`).join('')}
           </Text>
           {barPots.map((p) => (
             <View key={p.name} style={{ marginTop: 10 }}>
-              <View style={styles.staffRoleRow}>
+              <View style={[styles.staffRoleRow, { paddingHorizontal: 16 }]}>
                 <Text style={styles.staffName}>🍸 {p.name}</Text>
                 <Text style={styles.reportTipsNote}>  ${centsToDisplay(p.tipsCents)} tips</Text>
               </View>
               {p.staffIds.length === 0 && (
-                <Text style={[styles.staffRole, { color: AMBER }]}>
+                <Text style={[styles.staffRole, { color: AMBER, paddingHorizontal: 16 }]}>
                   No bartenders added. Reopen the report in Daily Report and add them.
                 </Text>
               )}
-              {p.staffIds.map((id) => {
+              {[...p.staffIds]
+                .sort((a, b) => byName(
+                  { name: directory.find((d) => d.id === a)?.name ?? '' },
+                  { name: directory.find((d) => d.id === b)?.name ?? '' },
+                ))
+                .map((id) => {
                 const person = directory.find((d) => d.id === id);
                 return (
                   <View key={id} style={styles.staffRow}>
@@ -1599,7 +1667,7 @@ export default function CalculateScreen() {
     <View style={styles.resultsSection}>
       <Text style={styles.resultsTitle}>Results</Text>
 
-      {summary.perServerBreakdown.map((s, index) => (
+      {[...summary.perServerBreakdown].sort(byName).map((s, index) => (
         <View
           key={s.id}
           style={[
@@ -1671,13 +1739,15 @@ export default function CalculateScreen() {
                 <Text style={styles.poolName}>🍸 {p.name} tips</Text>
                 <Text style={styles.poolAmount}>${centsToDisplay(p.tipsCents)}</Text>
               </View>
-              {p.toHouseCents > 0 && (
-                <View style={styles.tipOutRow}>
-                  <Text style={styles.tipOutLabel}>→ To the house pool ({barToHousePct}% of bar sales)</Text>
-                  <Text style={styles.tipOutAmount}>−${centsToDisplay(p.toHouseCents)}</Text>
+              {p.outs.filter((o) => o.cents > 0).map((o) => (
+                <View key={o.receiver} style={styles.tipOutRow}>
+                  <Text style={styles.tipOutLabel}>
+                    → To the {o.receiver === 'house_pool' ? 'house pool' : o.receiver} ({o.percent}% of bar sales)
+                  </Text>
+                  <Text style={styles.tipOutAmount}>−${centsToDisplay(o.cents)}</Text>
                 </View>
-              )}
-              {p.shares.map((a) => (
+              ))}
+              {[...p.shares].sort(byName).map((a) => (
                 <View key={a.staffId} style={styles.poolRow}>
                   <Text style={styles.poolMeta}>   {a.name} · {a.hoursWorked}h</Text>
                   <Text style={styles.poolMeta}>${centsToDisplay(a.calculatedAmount)}</Text>
@@ -1692,7 +1762,7 @@ export default function CalculateScreen() {
                 <Text style={styles.poolName}>Bar tip-out from servers</Text>
                 <Text style={styles.poolAmount}>${centsToDisplay(barResult.tipOutCents)}</Text>
               </View>
-              {barResult.tipOutShares.map((a) => (
+              {[...barResult.tipOutShares].sort(byName).map((a) => (
                 <View key={a.staffId} style={styles.poolRow}>
                   <Text style={styles.poolMeta}>   {a.name} · {a.hoursWorked}h</Text>
                   <Text style={styles.poolMeta}>${centsToDisplay(a.calculatedAmount)}</Text>
@@ -1703,10 +1773,10 @@ export default function CalculateScreen() {
         </View>
       )}
 
-      {Object.keys(directTipOutTotals).some((role) => role !== 'bartender') && (
+      {Object.keys(directTipOutTotals).some((role) => role !== 'bartender' && role !== 'kitchen') && (
         <View style={styles.poolCard}>
           <Text style={styles.poolCardTitle}>Direct Tip-Outs</Text>
-          {Object.entries(directTipOutTotals).filter(([role]) => role !== 'bartender').map(([role, amount], i) => (
+          {Object.entries(directTipOutTotals).filter(([role]) => role !== 'bartender' && role !== 'kitchen').map(([role, amount], i) => (
             <View key={role}>
               {i > 0 && <View style={styles.divider} />}
               <View style={styles.poolRow}>
@@ -1720,12 +1790,33 @@ export default function CalculateScreen() {
         </View>
       )}
 
-      {summary.totalHousePool + (barResult?.toHouseCents ?? 0) > 0 && (
+      {barResult && barResult.kitchenCents > 0 && (
+        <View style={styles.poolCard}>
+          <View style={styles.poolCardHeader}>
+            <Text style={styles.poolCardTitle}>Kitchen</Text>
+            <Text style={styles.poolCardTotal}>${centsToDisplay(barResult.kitchenCents)}</Text>
+          </View>
+          {[...barResult.kitchenShares].sort(byName).map((a, i) => (
+            <View key={a.staffId}>
+              {i > 0 && <View style={styles.divider} />}
+              <View style={styles.poolRow}>
+                <View>
+                  <Text style={styles.poolName}>{a.name}</Text>
+                  <Text style={styles.poolMeta}>{a.hoursWorked}h</Text>
+                </View>
+                <Text style={styles.poolAmount}>${centsToDisplay(a.calculatedAmount)}</Text>
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
+
+      {(barResult?.poolCents ?? 0) > 0 && (
         <View style={styles.poolCard}>
           <View style={styles.poolCardHeader}>
             <Text style={styles.poolCardTitle}>House Pool</Text>
             <Text style={styles.poolCardTotal}>
-              ${centsToDisplay(summary.totalHousePool + (barResult?.toHouseCents ?? 0))}
+              ${centsToDisplay(barResult?.poolCents ?? 0)}
             </Text>
           </View>
           {housePoolAllocations.length === 0 ? (
@@ -1733,7 +1824,7 @@ export default function CalculateScreen() {
               No support staff on shift — pool unallocated.
             </Text>
           ) : (
-            housePoolAllocations.map((a, i) => (
+            [...housePoolAllocations].sort(byName).map((a, i) => (
               <View key={a.staffId}>
                 {i > 0 && <View style={styles.divider} />}
                 <View style={styles.poolRow}>
@@ -1741,9 +1832,7 @@ export default function CalculateScreen() {
                     <Text style={styles.poolName}>{a.name}</Text>
                     <Text style={styles.poolMeta}>
                       {a.hoursWorked}h
-                      {a.distributionType === 'points'
-                        ? ` · ${a.points.toFixed(1)} pts`
-                        : ' · fixed'}
+                      {tipRules.find((r) => r.receiver === 'house_pool')?.split === 'equal' ? ' · equal share' : ' · by hours'}
                     </Text>
                   </View>
                   <Text style={styles.poolAmount}>
@@ -1881,7 +1970,7 @@ export default function CalculateScreen() {
                 ) : allStaff.length === 0 ? (
                   <Text style={styles.emptyText}>No staff found for this location.</Text>
                 ) : (
-                  allStaff.map((s, index) => {
+                  [...allStaff].sort(byName).map((s, index) => {
                     const isSelected = selectedIds.has(s.id);
                     const isServer = SERVER_ROLES.has(s.role);
                     return (

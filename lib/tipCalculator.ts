@@ -219,6 +219,20 @@ export interface CrewMember {
   hours: number;
 }
 
+/** Split an amount equally between people, to the exact cent. */
+export function splitEqually(totalCents: number, people: CrewMember[]): HousePoolAllocation[] {
+  return calculateHousePool(
+    totalCents,
+    people.map((p) => ({
+      staffId: p.staffId,
+      name: p.name,
+      distribution_type: 'points' as const,
+      points_per_hour: 1,
+      hours_worked: 1,
+    })),
+  ).map((a, i) => ({ ...a, hoursWorked: people[i].hours, points: 1 }));
+}
+
 /** Split an amount between people by their hours, to the exact cent. */
 export function splitByHours(totalCents: number, people: CrewMember[]): HousePoolAllocation[] {
   return calculateHousePool(
@@ -240,29 +254,41 @@ export interface BarPotInput {
   crew: CrewMember[]; // everyone who worked that bar, with their hours
 }
 
+export interface BarTipOut {
+  receiver: string; // e.g. 'house_pool', 'kitchen'
+  percent: number;  // % of the bar's own sales
+}
+
 export interface BarPotResult {
   name: string;
   tipsCents: number;
-  toHouseCents: number; // the bar's tip-out to the house pool
+  outs: Array<{ receiver: string; percent: number; cents: number }>; // the bar's tip-outs
+  toHouseCents: number; // the part of outs going to the house pool
   netCents: number;     // what the bartenders share
   shares: HousePoolAllocation[];
 }
 
 /**
- * Each bar pot tips out a % of the bar's own sales to the house pool (never
- * more than its tips), then the rest is split by hours among that bar's crew.
+ * Each bar pot tips out a % of the bar's own sales to each receiver (never
+ * more than its tips in total), then the rest is split by hours among that
+ * bar's crew.
  */
-export function calculateBarPots(pots: BarPotInput[], barToHousePct: number): BarPotResult[] {
+export function calculateBarPots(pots: BarPotInput[], tipOuts: BarTipOut[]): BarPotResult[] {
   return pots.map((p) => {
     const tips = Math.max(0, p.tipsCents);
-    const toHouse = Math.min(tips, Math.round(Math.max(0, p.salesCents) * (barToHousePct / 100)));
-    const net = tips - toHouse;
+    let left = tips;
+    const outs = tipOuts.map((o) => {
+      const cents = Math.min(left, Math.round(Math.max(0, p.salesCents) * (o.percent / 100)));
+      left -= cents;
+      return { receiver: o.receiver, percent: o.percent, cents };
+    });
     return {
       name: p.name,
       tipsCents: tips,
-      toHouseCents: toHouse,
-      netCents: net,
-      shares: splitByHours(net, p.crew),
+      outs,
+      toHouseCents: outs.filter((o) => o.receiver === 'house_pool').reduce((s, o) => s + o.cents, 0),
+      netCents: left,
+      shares: splitByHours(left, p.crew),
     };
   });
 }
