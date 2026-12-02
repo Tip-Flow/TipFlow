@@ -306,6 +306,12 @@ export default function CalculateScreen() {
   // whatever shift date the manager loads (not just today's date)
   const [pushCache, setPushCache] = useState<Array<{ staff_member_id: string | null; hours: number; employee_name?: string }> | null>(null);
   const [pushCacheDate, setPushCacheDate] = useState<string | null>(null);
+  // Push hours for the loaded shift's date (kept per night by the nightly sync).
+  const [pushInfo, setPushInfo] = useState<{ date: string; count: number; totalHours: number; syncedAt: string | null } | null>(null);
+  const [refreshingPush, setRefreshingPush] = useState(false);
+  // Finding people: search by name, and show only who worked this shift.
+  const [staffSearch, setStaffSearch] = useState('');
+  const [onlyWorked, setOnlyWorked] = useState(true);
 
   // Squirrel POS sales cache — same "raw cache + date" pattern as Push, so
   // handleLoadShift can re-match against whatever date a loaded shift is on.
@@ -682,6 +688,55 @@ export default function CalculateScreen() {
     }
   }
 
+  // ── Push hours for a date: what's kept, or ask Push now (refresh) ─────────
+  // Returns the employees, or null when nothing is kept for that date yet.
+  async function fetchPushHours(date: string, mode: 'read' | 'refresh') {
+    if (!locationId) return null;
+    try {
+      const { data, error } = await supabase.functions.invoke('sync-push-labour', {
+        body: { location_id: locationId, date, mode },
+      });
+      if (error) throw error;
+      if (!data?.stored) return null;
+      const employees = (data.employees ?? []) as Array<{ staff_member_id: string | null; hours: number; employee_name?: string }>;
+      setPushCache(employees);
+      setPushCacheDate(date);
+      setPushInfo({ date, count: employees.length, totalHours: Number(data.totalHours ?? 0), syncedAt: data.synced_at ?? null });
+      return employees;
+    } catch (err) {
+      console.warn('[Calculate] Push hours', mode, 'failed:', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  // Refresh from Push: ask Push again (after a GM fixes a punch) and refill hours.
+  async function refreshFromPush() {
+    if (!activeShiftId) return;
+    setRefreshingPush(true);
+    try {
+      const employees = await fetchPushHours(shiftDate, 'refresh');
+      if (!employees) {
+        showAlert('Push hours not loaded', 'Mise could not get hours from Push for this date. Try again in a minute.');
+        return;
+      }
+      const { hoursMap, totalHours } = computePushHoursMap(employees, shiftDate, shiftDate, directory.length ? directory : allStaff);
+      setPushHours(hoursMap);
+      const hrs = (id: string) => (hoursMap[id] !== undefined ? String(hoursMap[id]) : '');
+      setServers((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
+      setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
+      setBarHours((prev) => {
+        const next: Record<string, string> = {};
+        for (const id of Object.keys(prev).concat(barPots.flatMap((p) => p.staffIds))) next[id] = hrs(id);
+        return next;
+      });
+      setPushFilledIds(new Set(Object.keys(hoursMap)));
+      setSummary(null);
+      triggerPushBanner(`Push hours refreshed for ${formatDate(shiftDate)}: ${employees.length} staff, ${Math.round(totalHours * 10) / 10}h`);
+    } finally {
+      setRefreshingPush(false);
+    }
+  }
+
    // ── Load a pending shift into the calculation form ────────────────────────
   async function handleLoadShift(shift: ActiveShift) {
     console.log('[Calculate] Load tapped for shift:', shift.id);
@@ -696,11 +751,16 @@ export default function CalculateScreen() {
         allocMap[a.staff_id] = { server_sales: a.server_sales ?? 0, hours_worked: a.hours_worked ?? 0 };
       }
 
-      // Re-match the Push labour cache against this shift's own date, not
-      // today's date — a manager can load a pending shift from any day.
+      // Push hours for this shift's own date: what the nightly sync kept,
+      // or ask Push now if nothing is kept for that date yet.
+      setPushInfo(null);
+      let pushEmployees = await fetchPushHours(shift.date, 'read');
+      if (!pushEmployees) pushEmployees = await fetchPushHours(shift.date, 'refresh');
       const { hoursMap, totalHours } = computePushHoursMap(
-        pushCache, pushCacheDate, shift.date, directory.length ? directory : allStaff,
+        pushEmployees ?? [], shift.date, shift.date, directory.length ? directory : allStaff,
       );
+      setStaffSearch('');
+      setOnlyWorked(true);
       const staffCount = Object.keys(hoursMap).length;
       setPushHours(hoursMap);
 
@@ -820,7 +880,9 @@ export default function CalculateScreen() {
           const reportRow = reportMap[s.id];
           return {
             ...s,
-            included: !!allocMap[s.id] || !!reportRow,
+            // Anyone Push says worked is switched on (runners, hosts, kitchen,
+            // bartenders), so nobody who worked misses their share.
+            included: !!allocMap[s.id] || !!reportRow || (hrs !== undefined && hrs > 0),
             hoursWorked: hrs !== undefined ? String(hrs) : '',
             reportTipsCents: reportRow ? reportRow.tipsCents : 0,
           };
@@ -947,13 +1009,35 @@ export default function CalculateScreen() {
             'Calculate anyway?',
           [
             { text: 'Cancel', style: 'cancel' },
-            { text: 'Calculate', onPress: runCalculation },
+            { text: 'Calculate', onPress: checkLongShiftsThenRun },
           ],
         );
         return;
       }
     }
 
+    checkLongShiftsThenRun();
+  }
+
+  // A flag, not a block: anyone over 12 hours on one shift is worth a look in Push.
+  function checkLongShiftsThenRun() {
+    const crew = barCrew();
+    const long = [
+      ...servers.filter((s) => s.included).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
+      ...supportStaff.filter((s) => s.included && !barCrewIds.has(s.id)).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
+      ...crew.map((c) => ({ name: c.name, h: c.hours })),
+    ].filter((p) => p.h > 12);
+    if (long.length > 0) {
+      showAlert(
+        'Over 12 hours',
+        `${long.map((p) => `${p.name}: ${p.h}h`).join('\n')}\n\nCheck these punches in Push. Calculate anyway?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Calculate anyway', onPress: runCalculation },
+        ],
+      );
+      return;
+    }
     runCalculation();
   }
 
@@ -1356,6 +1440,19 @@ export default function CalculateScreen() {
 
   const directTipOutTotals = getDirectTipOutTotals();
 
+  // Hours are read-only once Push has hours for this shift's date: a wrong
+  // punch is fixed in Push, then Refresh from Push. With no Push hours for
+  // the date, the boxes stay open so the GM isn't stuck.
+  const hoursLocked = !!activeShiftId && !!pushInfo && pushInfo.date === shiftDate && pushInfo.count > 0;
+
+  // Search by name, and (once a shift is loaded) only who worked it.
+  const searchText = staffSearch.trim().toLowerCase();
+  function shown(s: { id: string; name: string; included: boolean; hoursWorked: string }) {
+    if (searchText && !s.name.toLowerCase().includes(searchText)) return false;
+    if (activeShiftId && onlyWorked && !searchText) return s.included || (parseFloat(s.hoursWorked) || 0) > 0;
+    return true;
+  }
+
   // ── Render ────────────────────────────────────────────────────────────────
 
   // Servers table header for desktop
@@ -1370,7 +1467,7 @@ export default function CalculateScreen() {
   ) : null;
 
   const serversDesktopRows = isDesktop ? (
-    servers.map((s, index) => (
+    servers.filter(shown).map((s, index) => (
       <View key={s.id}>
         {index > 0 && <View style={styles.divider} />}
         <View style={[styles.desktopServerRow, !s.included && styles.mutedBlock]}>
@@ -1408,7 +1505,7 @@ export default function CalculateScreen() {
               value={s.hoursWorked}
               onChangeText={(t) => updateServer(s.id, 'hoursWorked', t)}
               keyboardType="decimal-pad"
-              editable={s.included}
+              editable={s.included && !hoursLocked}
             />
             {pushFilledIds.has(s.id) && (
               <Text style={styles.pushBadgeSmall}>Push</Text>
@@ -1514,7 +1611,50 @@ export default function CalculateScreen() {
             placeholderTextColor={MUTED}
           />
         </View>
+        {activeShiftId && (
+          <>
+            <View style={styles.divider} />
+            <View style={[styles.field, { alignItems: 'center' }]}>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={styles.fieldLabel}>Hours from Push</Text>
+                <Text style={[styles.staffRole, { color: hoursLocked ? MUTED : AMBER }]}>
+                  {hoursLocked
+                    ? `${pushInfo!.count} staff, ${Math.round(pushInfo!.totalHours * 10) / 10}h${pushInfo!.syncedAt ? ` · updated ${new Date(pushInfo!.syncedAt).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : ''} · Wrong punch? Fix it in Push, then refresh.`
+                    : 'No Push hours for this date yet. Hours you type will be checked.'}
+                </Text>
+              </View>
+              <Pressable onPress={refreshFromPush} disabled={refreshingPush} style={{ paddingHorizontal: 12, paddingVertical: 8, borderColor: BLUE, borderWidth: 1, borderRadius: 10 }}>
+                {refreshingPush ? <ActivityIndicator size="small" color={BLUE} /> : <Text style={{ color: BLUE, fontWeight: '700' }}>Refresh from Push</Text>}
+              </Pressable>
+            </View>
+          </>
+        )}
       </View>
+
+      {/* Find people */}
+      {!loadingStaff && (
+        <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 12, gap: 10 }]}>
+          <TextInput
+            style={[styles.textInput, { textAlign: 'left', borderColor: BORDER, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }]}
+            placeholder="Search staff by name"
+            placeholderTextColor={MUTED}
+            value={staffSearch}
+            onChangeText={setStaffSearch}
+            autoCapitalize="none"
+          />
+          {activeShiftId && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+              <Text style={styles.staffRole}>Only show who worked this shift</Text>
+              <Switch
+                value={onlyWorked}
+                onValueChange={setOnlyWorked}
+                trackColor={{ false: BORDER, true: BLUE_DIM }}
+                thumbColor={onlyWorked ? BLUE : MUTED}
+              />
+            </View>
+          )}
+        </View>
+      )}
 
       {/* Servers */}
       <View style={styles.card}>
@@ -1531,7 +1671,7 @@ export default function CalculateScreen() {
             {serversDesktopRows}
           </>
         ) : (
-          servers.map((s, index) => (
+          servers.filter(shown).map((s, index) => (
             <View key={s.id}>
               {index > 0 && <View style={styles.divider} />}
               <View style={[styles.serverBlock, !s.included && styles.mutedBlock]}>
@@ -1589,6 +1729,7 @@ export default function CalculateScreen() {
                         value={s.hoursWorked}
                         onChangeText={(t) => updateServer(s.id, 'hoursWorked', t)}
                         keyboardType="decimal-pad"
+                        editable={!hoursLocked}
                       />
                     </View>
                   </View>
@@ -1641,6 +1782,7 @@ export default function CalculateScreen() {
                       value={barHours[id] ?? ''}
                       onChangeText={(t) => updateBarHours(id, t)}
                       keyboardType="decimal-pad"
+                      editable={!hoursLocked}
                     />
                   </View>
                 );
@@ -1655,7 +1797,7 @@ export default function CalculateScreen() {
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Support Staff</Text>
           <Text style={styles.cardSubtitle}>Hours worked determines house pool share. Bartenders switched on here share the servers' bar tip-out instead.</Text>
-          {supportStaff.filter((s) => !barCrewIds.has(s.id)).map((s, index) => (
+          {supportStaff.filter((s) => !barCrewIds.has(s.id) && shown(s)).map((s, index) => (
             <View key={s.id}>
               {index > 0 && <View style={styles.divider} />}
               <View style={[styles.staffRow, !s.included && styles.mutedBlock]}>
@@ -1682,7 +1824,7 @@ export default function CalculateScreen() {
                   value={s.hoursWorked}
                   onChangeText={(t) => updateSupportHours(s.id, t)}
                   keyboardType="decimal-pad"
-                  editable={s.included}
+                  editable={s.included && !hoursLocked}
                 />
                 <Switch
                   value={s.included}

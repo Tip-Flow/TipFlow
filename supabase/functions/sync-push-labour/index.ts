@@ -1,5 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-import { getEmployeeLabour } from '../_shared/push.ts';
+import { syncPushHours } from '../_shared/pushHours.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -9,12 +9,9 @@ const corsHeaders = {
 const ADMIN_EMAILS = ['sukhi.muker@gmail.com', 'sukhi@drsukhi.com'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-// All current restaurants are in BC. Move this to a per-location setting
+// Canteen Ossington is in Toronto. Move this to a per-location setting
 // before onboarding a restaurant in another time zone.
-const RESTAURANT_TZ = 'America/Vancouver';
-
-// Labour types that represent non-worked time — excluded from hour totals
-const NON_WORKED_TYPES = new Set(['vac', 'vacation', 'pto', 'holiday', 'stat', 'sick', 'leave']);
+const RESTAURANT_TZ = 'America/Toronto';
 
 class HttpError extends Error {
   status: number;
@@ -24,22 +21,15 @@ class HttpError extends Error {
   }
 }
 
-function normalizeName(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
-}
-
 // Today's date in the restaurant's own time zone, as YYYY-MM-DD.
 function restaurantToday(): string {
   return new Intl.DateTimeFormat('en-CA', { timeZone: RESTAURANT_TZ }).format(new Date());
 }
 
-interface EmployeeCacheEntry {
-  employee_name: string;
-  staff_member_id: string | null;
-  hours: number;
-  position_name: string;
-}
-
+// Push hours for one location and date.
+//   mode 'refresh' (default): ask Push now, keep the result, return it.
+//   mode 'read': return the hours already kept for that date (no Push call);
+//                { stored: false } if there are none yet.
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -50,7 +40,7 @@ Deno.serve(async (req: Request) => {
     });
 
   try {
-    let body: { location_id?: unknown; date?: unknown };
+    let body: { location_id?: unknown; date?: unknown; mode?: unknown };
     try {
       body = await req.json();
     } catch {
@@ -58,6 +48,7 @@ Deno.serve(async (req: Request) => {
     }
     const locationId = typeof body.location_id === 'string' ? body.location_id : '';
     if (!UUID_RE.test(locationId)) throw new HttpError(400, 'location_id is required');
+    const mode = body.mode === 'read' ? 'read' : 'refresh';
 
     const date = typeof body.date === 'string' && body.date ? body.date : restaurantToday();
     if (!DATE_RE.test(date) || isNaN(Date.parse(date))) {
@@ -70,7 +61,7 @@ Deno.serve(async (req: Request) => {
       { auth: { autoRefreshToken: false, persistSession: false } },
     );
 
-    // ── Auth: admin, or a manager of THIS location ───────────────────────────
+    // ── Auth: admin, or a manager of this location (or its organisation) ─────
     const authHeader = req.headers.get('Authorization');
     if (!authHeader) throw new HttpError(401, 'Unauthorized');
     const { data: { user }, error: authErr } = await admin.auth.getUser(
@@ -78,100 +69,67 @@ Deno.serve(async (req: Request) => {
     );
     if (authErr || !user) throw new HttpError(401, 'Unauthorized');
 
-    const isAdmin = ADMIN_EMAILS.includes(user.email ?? '');
-    if (!isAdmin) {
-      const { data: mgrRows, error: mgrErr } = await admin
-        .from('managers')
-        .select('id')
-        .eq('email', user.email ?? '')
-        .eq('location_id', locationId)
-        .limit(1);
-      if (mgrErr || !mgrRows || mgrRows.length === 0) {
-        throw new HttpError(403, 'This location does not belong to your account');
-      }
-    }
-
-    // ── Push company comes from our own records, never from the caller ───────
     const { data: loc, error: locErr } = await admin
       .from('locations')
-      .select('id, push_company_id')
+      .select('id, push_company_id, organisation_id')
       .eq('id', locationId)
       .maybeSingle();
     if (locErr) throw new Error(`location lookup failed: ${locErr.message}`);
     if (!loc) throw new HttpError(404, 'Location not found');
+
+    if (!ADMIN_EMAILS.includes(user.email ?? '')) {
+      const { data: mgrRows, error: mgrErr } = await admin
+        .from('managers')
+        .select('location_id, organisation_id, role')
+        .ilike('email', user.email ?? '');
+      const ok = !mgrErr && (mgrRows ?? []).some((m) =>
+        m.location_id === locationId ||
+        (m.role === 'regional_manager' && !!m.organisation_id && m.organisation_id === loc.organisation_id));
+      if (!ok) throw new HttpError(403, 'This location does not belong to your account');
+    }
+
+    // ── read: what's already kept for the date ───────────────────────────────
+    if (mode === 'read') {
+      const { data: row, error: rowErr } = await admin
+        .from('push_hours')
+        .select('employees, synced_at')
+        .eq('location_id', locationId)
+        .eq('business_date', date)
+        .maybeSingle();
+      if (rowErr) throw new Error(`hours lookup failed: ${rowErr.message}`);
+      if (!row) return respond({ success: true, stored: false, date, employees: [] });
+      // deno-lint-ignore no-explicit-any
+      const employees = (row.employees ?? []) as any[];
+      return respond({
+        success: true,
+        stored: true,
+        date,
+        employees,
+        synced_at: row.synced_at,
+        totalHours: Math.round(employees.reduce((s, e) => s + Number(e.hours ?? 0), 0) * 100) / 100,
+        matchedCount: employees.filter((e) => e.staff_member_id).length,
+        count: employees.length,
+      });
+    }
+
+    // ── refresh: ask Push now ────────────────────────────────────────────────
     if (!loc.push_company_id) throw new HttpError(400, 'This location has no Push company configured');
-
-    // ── Staff for name matching. Shared names are never matched. ─────────────
-    const { data: staffRows, error: staffErr } = await admin
-      .from('staff_members')
-      .select('id, name')
-      .eq('location_id', locationId);
-    if (staffErr) throw new Error(`staff lookup failed: ${staffErr.message}`);
-
-    const nameToId = new Map<string, string>();
-    const ambiguousNames = new Set<string>();
-    for (const s of staffRows ?? []) {
-      const key = normalizeName(String(s.name));
-      if (nameToId.has(key)) ambiguousNames.add(key);
-      else nameToId.set(key, s.id);
-    }
-
-    // ── Push hours for the date ──────────────────────────────────────────────
-    const rawRows = await getEmployeeLabour(Number(loc.push_company_id), date, date);
-
-    const hoursPerEmployee = new Map<string, { hours: number; positionName: string }>();
-    let skippedNonWorked = 0;
-    for (const row of rawRows) {
-      if (NON_WORKED_TYPES.has(String(row.labourType).toLowerCase())) {
-        skippedNonWorked++;
-        continue;
-      }
-      const existing = hoursPerEmployee.get(row.employeeName) ?? { hours: 0, positionName: row.positionName };
-      hoursPerEmployee.set(row.employeeName, {
-        hours: Math.round((existing.hours + row.hours) * 100) / 100,
-        positionName: existing.positionName || row.positionName,
-      });
-    }
-
-    const employees: EmployeeCacheEntry[] = [];
-    const sharedNames: string[] = [];
-    for (const [employeeName, { hours, positionName }] of hoursPerEmployee) {
-      const key = normalizeName(employeeName);
-      let staffMemberId: string | null = null;
-      if (ambiguousNames.has(key)) {
-        sharedNames.push(employeeName);
-      } else {
-        staffMemberId = nameToId.get(key) ?? null;
-      }
-      employees.push({
-        employee_name: employeeName,
-        staff_member_id: staffMemberId,
-        hours,
-        position_name: positionName,
-      });
-    }
-
-    const totalHours = Math.round(employees.reduce((s, e) => s + e.hours, 0) * 100) / 100;
-    const matchedCount = employees.filter((e) => e.staff_member_id !== null).length;
-
-    const { error: updateErr } = await admin
-      .from('locations')
-      .update({ push_labour_cache: employees, push_labour_cache_date: date })
-      .eq('id', locationId);
-    if (updateErr) throw new Error(`cache update failed: ${updateErr.message}`);
+    const result = await syncPushHours(admin, locationId, Number(loc.push_company_id), date);
 
     console.log('[sync-push-labour] location', locationId, '| date', date,
-      '| employees', employees.length, '| matched', matchedCount,
-      '| shared names', sharedNames.length, '| non-worked skipped', skippedNonWorked);
+      '| employees', result.employees.length, '| matched', result.matchedCount,
+      '| shared names', result.sharedNames.length);
 
     return respond({
       success: true,
+      stored: true,
       date,
-      employees,
-      totalHours,
-      matchedCount,
-      count: employees.length,
-      shared_names: sharedNames,
+      employees: result.employees,
+      synced_at: result.syncedAt,
+      totalHours: result.totalHours,
+      matchedCount: result.matchedCount,
+      count: result.employees.length,
+      shared_names: result.sharedNames,
     });
 
   } catch (err: unknown) {
