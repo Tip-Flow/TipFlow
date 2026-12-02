@@ -1,6 +1,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { canActOnLocation } from '../_shared/access.ts';
 import { createUser, createTransaction } from '../_shared/zumrails.ts';
+import { newClaimToken, reconcileAllocation } from '../_shared/reconcile.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -87,7 +88,7 @@ async function loadAllocationTarget(admin: any, id: string): Promise<Target> {
     .from('shifts').select('location_id').eq('id', a.shift_id).single();
   if (!shift) throw new Error('Shift not found for this allocation');
 
-  const claimToken = `claiming-${crypto.randomUUID()}`;
+  const claimToken = newClaimToken();
   const amountCents = Math.round(Number(a.calculated_amount));
   const doneRef = String(a.eft_ref ?? '');
   return {
@@ -176,7 +177,7 @@ Deno.serve(async (req: Request) => {
     if (authErr || !user) throw new Error('Unauthorized');
 
     // What is being paid (amount and location come from the database, never the request body)
-    const target = payoutRequestId
+    let target = payoutRequestId
       ? await loadRequestTarget(admin, payoutRequestId)
       : await loadAllocationTarget(admin, tipAllocationId as string);
     console.log('[eft] start —', target.kind, target.id, '| state:', target.state);
@@ -198,6 +199,26 @@ Deno.serve(async (req: Request) => {
         eft_ref: `ZR-${target.doneTransactionId}`,
         net_amount_cents: target.doneNetCents,
       });
+    }
+    // Left unconfirmed last time: ask Zum Rails what really happened first.
+    if (target.state === 'busy' && target.kind === 'allocation') {
+      const check = await reconcileAllocation(admin, target.id);
+      console.log('[eft] unconfirmed payout checked —', target.id, '|', check.outcome);
+      if (check.outcome === 'recorded') {
+        return respond({
+          success: true,
+          already_processed: true,
+          reconciled: true,
+          zumrails_transaction_id: check.transactionId,
+          eft_ref: `ZR-${check.transactionId}`,
+          net_amount_cents: target.doneNetCents,
+        });
+      }
+      if (check.outcome === 'released') {
+        target = await loadAllocationTarget(admin, target.id); // never reached Zum Rails: pay it now
+      } else if (check.outcome === 'waiting') {
+        throw new Error("Zum Rails hasn't confirmed this payment yet. Mise checks again every 15 minutes; press Resume later.");
+      }
     }
     if (target.state === 'busy') {
       throw new Error('This payout is already in progress or needs review. Check Zum Rails before retrying.');
@@ -259,7 +280,7 @@ Deno.serve(async (req: Request) => {
         throw e;
       }
       console.error('[eft] AMBIGUOUS — left as processing:', target.kind, target.id);
-      throw new Error('Zum Rails did not confirm this payout. It is left as "processing". Check Zum Rails before retrying.');
+      throw new Error('Zum Rails did not confirm this payout in time. Mise checks Zum Rails every 15 minutes and records it, or frees it to pay again.');
     }
 
     // Record it

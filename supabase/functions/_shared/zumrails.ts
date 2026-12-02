@@ -269,3 +269,43 @@ export async function createTransaction(params: {
   console.log('[zumrails] createTransaction success id:', id);
   return id;
 }
+// Looks up payouts by their exact comment ('Mise payout <id>'). Used when Zum
+// Rails didn't answer in time, to find out whether the money actually went.
+// `trustworthy` is false when the filter doesn't seem to have been applied
+// (anything returned that doesn't carry the comment): then nobody should
+// conclude "not sent" from an empty answer.
+export async function findPayoutsByComment(comment: string): Promise<{
+  trustworthy: boolean;
+  matches: Array<{ id: string; status: string; amount: number }>;
+}> {
+  const token = await getToken();
+  const res = await timedFetch(`${BASE_URL}/api/transaction/filter`, {
+    method: 'POST',
+    headers: authHeaders(token),
+    body: JSON.stringify({ Comment: comment, ZumRailsType: 'AccountsPayable', PageNumber: 1, ItemsPerPage: 50 }),
+  });
+  const rawText = await res.text();
+  console.log('[zumrails] findPayoutsByComment status:', res.status);
+  if (!res.ok) throw zrError('findPayoutsByComment', res.status, rawText);
+
+  const result = parseJson('findPayoutsByComment', rawText);
+  const items = result.result?.Items;
+  if (!Array.isArray(items)) throw new Error('Zum Rails findPayoutsByComment returned no list');
+
+  // deno-lint-ignore no-explicit-any
+  const commentOf = (i: any) => String(i?.Comment ?? i?.comment ?? '').trim();
+  // deno-lint-ignore no-explicit-any
+  const trustworthy = items.every((i: any) => commentOf(i).includes(comment));
+  const matches = items
+    // deno-lint-ignore no-explicit-any
+    .filter((i: any) => commentOf(i) === comment)
+    // deno-lint-ignore no-explicit-any
+    .map((i: any) => ({
+      id: String(i.Id ?? i.id ?? ''),
+      status: String(i.TransactionStatus ?? i.transactionStatus ?? ''),
+      amount: Number(i.Amount ?? i.amount ?? 0),
+    }))
+    .filter((m) => m.id);
+  console.log('[zumrails] findPayoutsByComment items:', items.length, '| matches:', matches.length, '| trustworthy:', trustworthy);
+  return { trustworthy, matches };
+}
