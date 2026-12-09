@@ -357,6 +357,33 @@ export default function ReportsScreen() {
     );
   }
 
+  // Take the report out entirely, e.g. when Squirrel was corrected after upload.
+  function deleteReport() {
+    if (!review) return;
+    const date = review.report.business_date;
+    confirmPopup(
+      `Delete the report for ${date}?`,
+      'It is removed from Mise, so you can upload a corrected one. Any shift already saved for this night keeps its figures until you recalculate it. This can\'t be undone.',
+      async () => {
+        setReviewBusy(true);
+        setReviewError('');
+        try {
+          const { error: fnErr } = await supabase.functions.invoke('review-pos-report', {
+            body: { action: 'delete', report_id: review.report.id },
+          });
+          if (fnErr) throw new Error(await fnErrorMessage(fnErr, 'Could not delete the report.'));
+          setResults((prev) => prev.filter((fr) => fr.result.report_id !== review.report.id));
+          setReview(null);
+          loadRecent();
+        } catch (e: unknown) {
+          setReviewError(e instanceof Error ? e.message : 'Could not delete the report.');
+        } finally {
+          setReviewBusy(false);
+        }
+      },
+    );
+  }
+
   if (locationLoading) {
     return (
       <View style={s.screen}>
@@ -526,7 +553,11 @@ export default function ReportsScreen() {
                 .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
                 .filter((st) => !(kind === 'bar' && barIds.includes(st.id)))
                 .filter((st) => !q || st.name.toLowerCase().includes(q))
-                .slice(0, 8);
+                // For a bar, bartenders come first.
+                .sort((a, b) => kind === 'bar'
+                  ? Number(/bar/i.test(b.role ?? '')) - Number(/bar/i.test(a.role ?? ''))
+                  : 0)
+                .slice(0, kind === 'bar' ? 15 : 8);
               return (
                 <View key={l.pos_employee_key} style={s.tr}>
                   <View style={s.trTop}>
@@ -565,10 +596,11 @@ export default function ReportsScreen() {
                           ))}
                           {!isConfirmed && (
                             <Pressable
+                              style={s.addBarBtn}
                               disabled={reviewBusy}
                               onPress={() => { setOpenKey(open ? null : l.pos_employee_key); setSearch(''); }}
                             >
-                              <Text style={s.unmatched}>+ Add bartender</Text>
+                              <Text style={s.unmatched}>{open ? 'Close list ▴' : '+ Add bartender ▾'}</Text>
                             </Pressable>
                           )}
                         </View>
@@ -638,6 +670,9 @@ export default function ReportsScreen() {
               This report can't be confirmed because its totals or date don't match. Upload the correct report for this date.
             </Text>
           )}
+          <Pressable style={[s.deleteBtn, reviewBusy && s.disabled]} onPress={deleteReport} disabled={reviewBusy}>
+            <Text style={s.deleteBtnText}>Delete this report</Text>
+          </Pressable>
         </View>
       )}
     </ScrollView>
@@ -659,6 +694,9 @@ const s = StyleSheet.create({
   chip: { borderColor: '#2a3330', borderWidth: 1, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 12 },
   chipText: { color: '#93a8f4', fontWeight: '600' },
   secondaryBtn: { borderColor: '#3b5bdb', borderWidth: 1, borderRadius: 10, padding: 12, alignItems: 'center' },
+  deleteBtn: { borderColor: '#ef4444', borderWidth: 1, borderRadius: 10, padding: 12, alignItems: 'center', marginTop: 10 },
+  deleteBtnText: { color: '#f87171', fontWeight: '700' },
+  addBarBtn: { borderColor: '#3b5bdb', borderWidth: 1, borderRadius: 8, paddingVertical: 6, paddingHorizontal: 10, alignSelf: 'flex-start' },
   secondaryBtnText: { color: '#93a8f4', fontWeight: '700' },
   fileName: { color: '#e5e7eb', fontSize: 14 },
   primaryBtn: { backgroundColor: '#3b5bdb', borderRadius: 10, padding: 14, alignItems: 'center', marginTop: 8 },

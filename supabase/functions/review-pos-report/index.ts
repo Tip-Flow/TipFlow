@@ -1,4 +1,5 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { normalisePosName } from '../_shared/names.ts';
 import { canActOnLocation } from '../_shared/access.ts';
 
 const corsHeaders = {
@@ -41,7 +42,7 @@ Deno.serve(async (req: Request) => {
     }
     const action = String(body.action ?? '');
     const reportId = typeof body.report_id === 'string' ? body.report_id : '';
-    if (!['get', 'match', 'bar_staff', 'confirm', 'reopen', 'list'].includes(action)) throw new HttpError(400, 'Unknown action');
+    if (!['get', 'match', 'bar_staff', 'confirm', 'reopen', 'list', 'delete'].includes(action)) throw new HttpError(400, 'Unknown action');
     const listLocationId = typeof body.location_id === 'string' ? body.location_id : '';
     if (action === 'list') {
       if (!UUID_RE.test(listLocationId)) throw new HttpError(400, 'location_id is required');
@@ -105,12 +106,13 @@ Deno.serve(async (req: Request) => {
 
       const { data: line, error: lineErr } = await admin
         .from('pos_report_lines')
-        .select('id, account_kind')
+        .select('id, account_kind, pos_employee_name')
         .eq('report_id', reportId)
         .eq('pos_employee_key', key)
         .maybeSingle();
       if (lineErr) throw new Error(`line lookup failed: ${lineErr.message}`);
       if (!line) throw new HttpError(404, 'Account not found on this report');
+      const posName = normalisePosName(String(line.pos_employee_name ?? ''));
       if (line.account_kind && line.account_kind !== 'staff') {
         throw new HttpError(400, line.account_kind === 'bar'
           ? 'Bar accounts take a list of bartenders, not one match'
@@ -130,8 +132,8 @@ Deno.serve(async (req: Request) => {
         const { error: mapErr } = await admin
           .from('pos_employee_map')
           .upsert(
-            { location_id: locationId, pos_employee_key: key, staff_member_id: staffId, created_by: user.id },
-            { onConflict: 'location_id,pos_employee_key' },
+            { location_id: locationId, pos_employee_key: key, pos_employee_name: posName, staff_member_id: staffId, created_by: user.id },
+            { onConflict: 'location_id,pos_employee_key,pos_employee_name' },
           );
         if (mapErr) throw new Error(`saving match failed: ${mapErr.message}`);
       } else {
@@ -139,7 +141,8 @@ Deno.serve(async (req: Request) => {
           .from('pos_employee_map')
           .delete()
           .eq('location_id', locationId)
-          .eq('pos_employee_key', key);
+          .eq('pos_employee_key', key)
+          .eq('pos_employee_name', posName);
         if (delErr) throw new Error(`clearing match failed: ${delErr.message}`);
       }
 
@@ -231,6 +234,42 @@ Deno.serve(async (req: Request) => {
         throw new Error(`confirm failed: ${confErr.message}`);
       }
       console.log('[review-pos-report] confirmed', reportId, '| location', locationId, '| date', report.business_date);
+    }
+
+    // ── delete: take a report out, e.g. to upload a corrected one ──────────────
+    // Not once anyone on that night has been paid (or is being paid): the paid
+    // figures came from this report. Shifts already saved keep their numbers.
+    if (action === 'delete') {
+      const { data: shifts } = await admin
+        .from('shifts').select('id').eq('location_id', locationId).eq('date', report.business_date);
+      const shiftIds = (shifts ?? []).map((x: { id: string }) => x.id);
+      if (shiftIds.length) {
+        const { count } = await admin
+          .from('tip_allocations').select('id', { count: 'exact', head: true })
+          .in('shift_id', shiftIds)
+          .or('paid_at.not.is.null,eft_ref.not.is.null');
+        if ((count ?? 0) > 0) {
+          throw new HttpError(409, 'Someone on this night has already been paid, so this report can\'t be deleted.');
+        }
+      }
+      const { data: full } = await admin.from('pos_reports').select('storage_path').eq('id', reportId).maybeSingle();
+      const { error: delErr } = await admin.from('pos_reports').delete().eq('id', reportId);
+      if (delErr) throw new Error(`delete failed: ${delErr.message}`);
+      if (full?.storage_path) {
+        const { error: fileErr } = await admin.storage.from('pos-reports').remove([full.storage_path]);
+        if (fileErr) console.warn('[review-pos-report] file not removed:', fileErr.message);
+      }
+      await admin.from('mise_alerts').insert({
+        location_id: locationId,
+        kind: 'report_deleted',
+        title: `End-of-night report for ${report.business_date} deleted`,
+        body: report.status === 'confirmed'
+          ? 'It was confirmed. Any shift already saved for that night keeps its figures until it is recalculated.'
+          : null,
+        created_by: user.id,
+      });
+      console.log('[review-pos-report] deleted', reportId, '| location', locationId, '| date', report.business_date, '| by', user.id);
+      return respond({ deleted: true });
     }
 
     // ── reopen ───────────────────────────────────────────────────────────────

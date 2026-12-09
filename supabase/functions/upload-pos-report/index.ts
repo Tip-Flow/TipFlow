@@ -3,6 +3,7 @@ import { canActOnLocation } from '../_shared/access.ts';
 import { getDocumentProxy } from 'npm:unpdf';
 import * as XLSX from 'npm:xlsx@0.18.5';
 import { parseSquirrelCashout, type CashoutResult } from '../_shared/cashoutParser.ts';
+import { namesLookAlike, normalisePosName } from '../_shared/names.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -218,10 +219,28 @@ Deno.serve(async (req: Request) => {
     if (parsed.recognised) {
       const { data: mapRows, error: mapErr } = await admin
         .from('pos_employee_map')
-        .select('pos_employee_key, staff_member_id')
+        .select('pos_employee_key, pos_employee_name, staff_member_id')
         .eq('location_id', locationId);
       if (mapErr) throw new Error(`employee map lookup failed: ${mapErr.message}`);
-      const keyToStaff = new Map((mapRows ?? []).map((m) => [String(m.pos_employee_key), String(m.staff_member_id)]));
+      // Remembered matches: by number + name, and older ones by number only.
+      const exact = new Map<string, string>();
+      const byNumber = new Map<string, string>();
+      for (const m of mapRows ?? []) {
+        const name = String(m.pos_employee_name ?? '');
+        if (name) exact.set(`${m.pos_employee_key}|${name}`, String(m.staff_member_id));
+        else byNumber.set(String(m.pos_employee_key), String(m.staff_member_id));
+      }
+      const { data: staffRows } = await admin
+        .from('staff_members').select('id, name').eq('location_id', locationId);
+      const staffName = new Map((staffRows ?? []).map((st) => [String(st.id), String(st.name ?? '')]));
+      // A number seen with a new name (a "PARTY" account on a server's old
+      // number) starts unmatched, so nobody is paid someone else's tips.
+      const rememberedStaff = (key: string, name: string): string | null => {
+        const hit = exact.get(`${key}|${normalisePosName(name)}`);
+        if (hit) return hit;
+        const old = byNumber.get(key);
+        return old && namesLookAlike(name, staffName.get(old) ?? '') ? old : null;
+      };
 
       // Replace any earlier reading of this report.
       const { error: delErr } = await admin.from('pos_report_lines').delete().eq('report_id', reportId);
@@ -236,7 +255,8 @@ Deno.serve(async (req: Request) => {
         }
         seen.add(a.key);
         // A bar account is shared: the GM picks that night's bartenders in Review.
-        const staffId = a.kind === 'bar' ? null : (keyToStaff.get(a.key) ?? null);
+        // Bars, delivery and manager-override accounts are never one person.
+        const staffId = a.kind === 'staff' ? rememberedStaff(a.key, a.name) : null;
         if (staffId) matchedCount++;
         lines.push({
           report_id: reportId,
