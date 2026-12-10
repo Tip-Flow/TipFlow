@@ -170,11 +170,35 @@ function normalizeName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
 }
 
+// One person's hours from Push for a night. push_key is how a link to a Mise
+// staff member is remembered ('id:<Push id>' or 'name:<name>').
+type PushEntry = { staff_member_id: string | null; hours: number; employee_name?: string; push_key?: string };
+
+// Hours worth a second look before payout: a stray punch or a missed clock-out.
+const ODD_HOURS_MIN = 0.5;
+const ODD_HOURS_MAX = 12;
+function isOddHours(h: number): boolean {
+  return h > 0 && (h < ODD_HOURS_MIN || h > ODD_HOURS_MAX);
+}
+
+// Push people with hours this night who aren't linked to anyone in Mise.
+function unlinkedPushEntries(
+  cache: PushEntry[] | null,
+  cacheDate: string | null,
+  targetDate: string,
+  staffList: Array<{ id: string; name: string }>,
+): PushEntry[] {
+  if (!cache || cacheDate !== targetDate) return [];
+  const names = new Set(staffList.map((s) => normalizeName(s.name)));
+  return cache.filter((e) =>
+    e.hours > 0 && !e.staff_member_id && !(e.employee_name && names.has(normalizeName(e.employee_name))));
+}
+
 // Builds a staff_member_id → hours map from the Push labour cache, but only
 // when the cache's date matches the target date (the date of the shift being
 // worked on — not necessarily today, since managers can load past shifts).
 function computePushHoursMap(
-  cache: Array<{ staff_member_id: string | null; hours: number; employee_name?: string }> | null,
+  cache: PushEntry[] | null,
   cacheDate: string | null,
   targetDate: string,
   staffList: Array<{ id: string; name: string }>,
@@ -312,11 +336,17 @@ export default function CalculateScreen() {
   const [pushFilledIds, setPushFilledIds] = useState<Set<string>>(new Set());
   // Raw Push cache + its date, kept around so we can re-match hours against
   // whatever shift date the manager loads (not just today's date)
-  const [pushCache, setPushCache] = useState<Array<{ staff_member_id: string | null; hours: number; employee_name?: string }> | null>(null);
+  const [pushCache, setPushCache] = useState<PushEntry[] | null>(null);
   const [pushCacheDate, setPushCacheDate] = useState<string | null>(null);
   // Push hours for the loaded shift's date (kept per night by the nightly sync).
   const [pushInfo, setPushInfo] = useState<{ date: string; count: number; totalHours: number; syncedAt: string | null } | null>(null);
   const [refreshingPush, setRefreshingPush] = useState(false);
+  // Why sales & tips did or didn't load: no report, one waiting, or loaded.
+  const [reportStatus, setReportStatus] = useState<'none' | 'waiting' | 'loaded' | 'error' | null>(null);
+  // Linking a Push person to a Mise staff member.
+  const [linkTarget, setLinkTarget] = useState<PushEntry | null>(null);
+  const [linkSearch, setLinkSearch] = useState('');
+  const [linking, setLinking] = useState(false);
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
   const [onlyWorked, setOnlyWorked] = useState(true);
@@ -379,7 +409,7 @@ export default function CalculateScreen() {
         // so a later shift load can re-match against its own date.
         const todayStr = today();
         const cacheDate = locData.push_labour_cache_date ?? null;
-        const cache = locData.push_labour_cache as Array<{ staff_member_id: string | null; hours: number; employee_name?: string }> | null;
+        const cache = locData.push_labour_cache as PushEntry[] | null;
         setPushCache(cache);
         setPushCacheDate(cacheDate);
 
@@ -708,7 +738,7 @@ export default function CalculateScreen() {
       });
       if (error) throw error;
       if (!data?.stored) return null;
-      const employees = (data.employees ?? []) as Array<{ staff_member_id: string | null; hours: number; employee_name?: string }>;
+      const employees = (data.employees ?? []) as PushEntry[];
       setPushCache(employees);
       setPushCacheDate(date);
       setPushInfo({ date, count: employees.length, totalHours: Number(data.totalHours ?? 0), syncedAt: data.synced_at ?? null });
@@ -716,6 +746,56 @@ export default function CalculateScreen() {
     } catch (err) {
       console.warn('[Calculate] Push hours', mode, 'failed:', err instanceof Error ? err.message : String(err));
       return null;
+    }
+  }
+
+  // Put Push hours into the form. Returns the night's total hours.
+  function fillHoursFrom(employees: PushEntry[]): number {
+    const { hoursMap, totalHours } = computePushHoursMap(employees, shiftDate, shiftDate, directory.length ? directory : allStaff);
+    setPushHours(hoursMap);
+    const hrs = (id: string) => (hoursMap[id] !== undefined ? String(hoursMap[id]) : '');
+    setServers((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
+    setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
+    setBarHours((prev) => {
+      const next: Record<string, string> = {};
+      for (const id of Object.keys(prev).concat(barPots.flatMap((p) => p.staffIds))) next[id] = hrs(id);
+      return next;
+    });
+    setPushFilledIds(new Set(Object.keys(hoursMap)));
+    setSummary(null);
+    return totalHours;
+  }
+
+  // Link a Push person to a Mise staff member, once. Their hours load from
+  // then on, every night, however the name is spelled.
+  async function linkPushPerson(entry: PushEntry, staff: { id: string; name: string }) {
+    if (!locationId || !entry.employee_name) return;
+    setLinking(true);
+    try {
+      const { data, error } = await supabase.functions.invoke('sync-push-labour', {
+        body: {
+          location_id: locationId,
+          date: shiftDate,
+          mode: 'link',
+          push_key: entry.push_key || `name:${normalizeName(entry.employee_name)}`,
+          employee_name: entry.employee_name,
+          staff_member_id: staff.id,
+        },
+      });
+      if (error || !data?.success) throw error ?? new Error('link failed');
+      setLinkTarget(null);
+      setLinkSearch('');
+      const employees = await fetchPushHours(shiftDate, 'read');
+      if (employees) fillHoursFrom(employees);
+      // Switch them on if they're a server or support staff with hours now.
+      setServers((prev) => prev.map((s) => (s.id === staff.id ? { ...s, included: true } : s)));
+      setSupportStaff((prev) => prev.map((s) => (s.id === staff.id ? { ...s, included: true } : s)));
+      triggerPushBanner(`${entry.employee_name} in Push is now linked to ${staff.name}`);
+    } catch (err) {
+      console.warn('[Calculate] link Push person failed:', err instanceof Error ? err.message : String(err));
+      showAlert('Could not link', 'Mise could not save this link. Please try again.');
+    } finally {
+      setLinking(false);
     }
   }
 
@@ -729,18 +809,7 @@ export default function CalculateScreen() {
         showAlert('Push hours not loaded', 'Mise could not get hours from Push for this date. Try again in a minute.');
         return;
       }
-      const { hoursMap, totalHours } = computePushHoursMap(employees, shiftDate, shiftDate, directory.length ? directory : allStaff);
-      setPushHours(hoursMap);
-      const hrs = (id: string) => (hoursMap[id] !== undefined ? String(hoursMap[id]) : '');
-      setServers((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
-      setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: hrs(s.id) })));
-      setBarHours((prev) => {
-        const next: Record<string, string> = {};
-        for (const id of Object.keys(prev).concat(barPots.flatMap((p) => p.staffIds))) next[id] = hrs(id);
-        return next;
-      });
-      setPushFilledIds(new Set(Object.keys(hoursMap)));
-      setSummary(null);
+      const totalHours = fillHoursFrom(employees);
       triggerPushBanner(`Push hours refreshed for ${formatDate(shiftDate)}: ${employees.length} staff, ${Math.round(totalHours * 10) / 10}h`);
     } finally {
       setRefreshingPush(false);
@@ -764,6 +833,7 @@ export default function CalculateScreen() {
       // Push hours for this shift's own date: what the nightly sync kept,
       // or ask Push now if nothing is kept for that date yet.
       setPushInfo(null);
+      setReportStatus(null);
       let pushEmployees = await fetchPushHours(shift.date, 'read');
       if (!pushEmployees) pushEmployees = await fetchPushHours(shift.date, 'refresh');
       const { hoursMap, totalHours } = computePushHoursMap(
@@ -797,9 +867,12 @@ export default function CalculateScreen() {
           setRulesInfo('Default rules (could not load the saved rules)');
         }
         try {
-          const { data: rep } = await supabase.functions.invoke('get-pos-report-lines', {
+          const { data: rep, error: repInvokeErr } = await supabase.functions.invoke('get-pos-report-lines', {
             body: { location_id: locationId, date: shift.date },
           });
+          if (repInvokeErr) throw repInvokeErr;
+          const st = rep?.report_status;
+          setReportStatus(st === 'loaded' || st === 'waiting' || st === 'none' ? st : (rep?.report_id ? 'loaded' : 'none'));
           const lines = (rep?.lines ?? []) as Array<{
             staff_member_id: string;
             net_sales_cents: number;
@@ -823,6 +896,7 @@ export default function CalculateScreen() {
             tipsCents: p.tips_cents ?? 0,
           }));
         } catch (repErr) {
+          setReportStatus('error');
           console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
         }
       }
@@ -1032,18 +1106,18 @@ export default function CalculateScreen() {
     checkLongShiftsThenRun();
   }
 
-  // A flag, not a block: anyone over 12 hours on one shift is worth a look in Push.
+  // A flag, not a block: under 30 minutes or over 12 hours is worth a look in Push.
   function checkLongShiftsThenRun() {
     const crew = barCrew();
     const long = [
       ...servers.filter((s) => s.included).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
       ...supportStaff.filter((s) => s.included && !barCrewIds.has(s.id)).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
       ...crew.map((c) => ({ name: c.name, h: c.hours })),
-    ].filter((p) => p.h > 12);
+    ].filter((p) => isOddHours(p.h));
     if (long.length > 0) {
       showAlert(
-        'Over 12 hours',
-        `${long.map((p) => `${p.name}: ${p.h}h`).join('\n')}\n\nCheck these punches in Push. Calculate anyway?`,
+        'Check these hours',
+        `${long.map((p) => `${p.name}: ${p.h}h${p.h < ODD_HOURS_MIN ? ' (under 30 min)' : ' (over 12h)'}`).join('\n')}\n\nCheck these punches in Push. Calculate anyway?`,
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Calculate anyway', onPress: runCalculation },
@@ -1535,6 +1609,24 @@ export default function CalculateScreen() {
   // punch is fixed in Push, then Refresh from Push. With no Push hours for
   // the date, the boxes stay open so the GM isn't stuck.
   const hoursLocked = !!activeShiftId && !!pushInfo && pushInfo.date === shiftDate && pushInfo.count > 0;
+  // Push people with hours tonight who aren't linked to anyone in Mise.
+  const linkStaffList = directory.length ? directory : allStaff;
+  const unlinkedPush = activeShiftId ? unlinkedPushEntries(pushCache, pushCacheDate, shiftDate, linkStaffList) : [];
+  // Hours worth a second look (a stray punch, a missed clock-out).
+  const oddHours = activeShiftId
+    ? [...servers, ...supportStaff]
+        .map((s) => ({ id: s.id, name: s.name, h: parseFloat(s.hoursWorked) || 0 }))
+        .filter((p) => isOddHours(p.h))
+    : [];
+  const reportStatusText =
+    reportStatus === 'loaded' ? 'Loaded — sales and tips are filled in from the confirmed report.'
+    : reportStatus === 'waiting' ? 'Report waiting to be confirmed — open Daily Report, match any accounts and confirm it. Sales and tips load after that.'
+    : reportStatus === 'none' ? 'No report uploaded for this date — upload the end-of-night report in Daily Report.'
+    : reportStatus === 'error' ? 'Could not check the report for this date. Try loading the shift again.'
+    : '';
+  const linkCandidates = linkStaffList
+    .filter((s) => !linkSearch.trim() || normalizeName(s.name).includes(normalizeName(linkSearch)))
+    .slice(0, 40);
 
   // Search by name, and (once a shift is loaded) only who worked it.
   const searchText = staffSearch.trim().toLowerCase();
@@ -1721,6 +1813,52 @@ export default function CalculateScreen() {
           </>
         )}
       </View>
+
+      {/* Sales & tips status, unlinked Push people, odd hours */}
+      {activeShiftId && (
+        <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 12, gap: 10 }]}>
+          <View style={{ gap: 2 }}>
+            <Text style={styles.fieldLabel}>Sales & tips from report</Text>
+            <Text style={[styles.staffRole, { color: reportStatus === 'loaded' ? MUTED : AMBER }]}>
+              {reportStatusText || 'Checking…'}
+            </Text>
+          </View>
+
+          {unlinkedPush.length > 0 && (
+            <View style={{ gap: 8 }}>
+              <View style={styles.divider} />
+              <Text style={styles.fieldLabel}>Push hours not linked to anyone in Mise</Text>
+              <Text style={styles.staffRole}>
+                Link each person once and their hours load every night from then on.
+              </Text>
+              {unlinkedPush.map((e) => (
+                <View key={e.push_key || e.employee_name} style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <Text style={[styles.staffRole, { flex: 1, color: AMBER }]}>
+                    Push has {e.hours}h for {e.employee_name}, who isn't linked to anyone in Mise.
+                  </Text>
+                  <Pressable
+                    onPress={() => { setLinkTarget(e); setLinkSearch(''); }}
+                    style={{ paddingHorizontal: 12, paddingVertical: 8, borderColor: BLUE, borderWidth: 1, borderRadius: 10 }}>
+                    <Text style={{ color: BLUE, fontWeight: '700' }}>Link</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
+
+          {oddHours.length > 0 && (
+            <View style={{ gap: 6 }}>
+              <View style={styles.divider} />
+              <Text style={styles.fieldLabel}>Check these hours</Text>
+              {oddHours.map((p) => (
+                <Text key={p.id} style={[styles.staffRole, { color: AMBER }]}>
+                  {p.name}: {p.h}h — {p.h < ODD_HOURS_MIN ? 'under 30 minutes' : 'over 12 hours'}. Check the punch in Push, then refresh.
+                </Text>
+              ))}
+            </View>
+          )}
+        </View>
+      )}
 
       {/* Find people */}
       {!loadingStaff && (
@@ -2173,6 +2311,49 @@ export default function CalculateScreen() {
 
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* ── Link a Push person to a Mise staff member ───────────────────────── */}
+      <Modal
+        visible={!!linkTarget}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setLinkTarget(null)}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', alignItems: 'center', justifyContent: 'center', padding: 20 }}>
+          <View style={{ backgroundColor: CARD, borderColor: BORDER, borderWidth: 1, borderRadius: 18, padding: 20, width: '100%', maxWidth: 480, maxHeight: '85%', gap: 12 }}>
+            <Text style={styles.cardTitle}>Link {linkTarget?.employee_name}</Text>
+            <Text style={styles.staffRole}>
+              Who is {linkTarget?.employee_name} in Mise? Push has {linkTarget?.hours}h for them on this date. Mise remembers this link for every night after.
+            </Text>
+            <TextInput
+              style={[styles.textInput, { textAlign: 'left', borderColor: BORDER, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }]}
+              placeholder="Search staff by name"
+              placeholderTextColor={MUTED}
+              value={linkSearch}
+              onChangeText={setLinkSearch}
+            />
+            <ScrollView style={{ maxHeight: 360 }}>
+              {linkCandidates.map((s) => (
+                <Pressable
+                  key={s.id}
+                  disabled={linking}
+                  onPress={() => linkTarget && linkPushPerson(linkTarget, s)}
+                  style={{ paddingVertical: 10, borderBottomColor: BORDER, borderBottomWidth: 1 }}>
+                  <Text style={{ color: WHITE, fontWeight: '600' }}>{s.name}</Text>
+                </Pressable>
+              ))}
+              {linkCandidates.length === 0 && (
+                <Text style={styles.staffRole}>No staff match that search. Add them in Staff first.</Text>
+              )}
+            </ScrollView>
+            <Pressable
+              onPress={() => setLinkTarget(null)}
+              disabled={linking}
+              style={{ borderColor: BLUE, borderWidth: 1, borderRadius: 10, paddingVertical: 12, alignItems: 'center' }}>
+              {linking ? <ActivityIndicator size="small" color={BLUE} /> : <Text style={{ color: BLUE, fontWeight: '700' }}>Cancel</Text>}
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
 
       {/* ── New Shift Modal ─────────────────────────────────────────────────── */}
       {/* Changes made by hand: say why; those payouts wait for approval */}

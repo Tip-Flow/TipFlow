@@ -10,6 +10,8 @@ export interface PushHoursEntry {
   staff_member_id: string | null;
   hours: number;
   position_name: string;
+  // 'id:<Push employee id>' or 'name:<normalised name>' — how links are remembered.
+  push_key?: string;
 }
 
 export interface PushHoursResult {
@@ -21,13 +23,45 @@ export interface PushHoursResult {
   syncedAt: string;
 }
 
-function normalizeName(name: string): string {
+export function normalizeName(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9 ]/g, '').replace(/\s+/g, ' ').trim();
+}
+
+// How one Push employee is remembered: by Push's own id when it sends one.
+export function pushKeyFor(employeeId: unknown, employeeName: string): string {
+  const id = employeeId === null || employeeId === undefined ? '' : String(employeeId).trim();
+  return id ? `id:${id}` : `name:${normalizeName(employeeName)}`;
+}
+
+// Older kept entries have no push_key: fall back to the name.
+export function entryKey(e: { push_key?: string; employee_name?: string }): string {
+  return e.push_key || `name:${normalizeName(String(e.employee_name ?? ''))}`;
+}
+
+// The location's saved Push links, as push_key -> staff_member_id.
+// deno-lint-ignore no-explicit-any
+export async function loadPushLinks(admin: any, locationId: string): Promise<Map<string, string>> {
+  const { data, error } = await admin
+    .from('push_employee_links')
+    .select('push_key, staff_member_id')
+    .eq('location_id', locationId);
+  if (error) throw new Error(`push links lookup failed: ${error.message}`);
+  const links = new Map<string, string>();
+  for (const l of data ?? []) links.set(String(l.push_key), String(l.staff_member_id));
+  return links;
+}
+
+// Fill in staff_member_id from saved links (also for hours kept before a link was made).
+export function applyLinks(employees: PushHoursEntry[], links: Map<string, string>): PushHoursEntry[] {
+  return employees.map((e) => {
+    const linked = links.get(entryKey(e)) ?? links.get(`name:${normalizeName(e.employee_name)}`);
+    return linked ? { ...e, staff_member_id: linked } : e;
+  });
 }
 
 // deno-lint-ignore no-explicit-any
 export async function syncPushHours(admin: any, locationId: string, pushCompanyId: number, date: string): Promise<PushHoursResult> {
-  // Staff for name matching. Shared names are never matched.
+  // Staff for name matching. Shared names are never matched by name.
   const { data: staffRows, error: staffErr } = await admin
     .from('staff_members')
     .select('id, name')
@@ -42,13 +76,17 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
     else nameToId.set(key, s.id);
   }
 
+  const links = await loadPushLinks(admin, locationId);
   const rawRows = await getEmployeeLabour(pushCompanyId, date, date);
 
-  const hoursPerEmployee = new Map<string, { hours: number; positionName: string }>();
+  // One entry per Push employee (by id when Push sends one), hours added up.
+  const hoursPerEmployee = new Map<string, { name: string; hours: number; positionName: string }>();
   for (const row of rawRows) {
     if (NON_WORKED_TYPES.has(String(row.labourType).toLowerCase())) continue;
-    const existing = hoursPerEmployee.get(row.employeeName) ?? { hours: 0, positionName: row.positionName };
-    hoursPerEmployee.set(row.employeeName, {
+    const key = pushKeyFor(row.employeeId, row.employeeName);
+    const existing = hoursPerEmployee.get(key) ?? { name: row.employeeName, hours: 0, positionName: row.positionName };
+    hoursPerEmployee.set(key, {
+      name: existing.name || row.employeeName,
       hours: Math.round((existing.hours + row.hours) * 100) / 100,
       positionName: existing.positionName || row.positionName,
     });
@@ -56,12 +94,30 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
 
   const employees: PushHoursEntry[] = [];
   const sharedNames: string[] = [];
-  for (const [employeeName, { hours, positionName }] of hoursPerEmployee) {
-    const key = normalizeName(employeeName);
-    let staffMemberId: string | null = null;
-    if (ambiguousNames.has(key)) sharedNames.push(employeeName);
-    else staffMemberId = nameToId.get(key) ?? null;
-    employees.push({ employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName });
+  const newLinks: Array<{ location_id: string; push_key: string; push_employee_name: string; staff_member_id: string }> = [];
+  for (const [pushKey, { name: employeeName, hours, positionName }] of hoursPerEmployee) {
+    const nameKey = normalizeName(employeeName);
+    // 1. A saved link (by Push id, or by this exact Push name).
+    let staffMemberId: string | null = links.get(pushKey) ?? links.get(`name:${nameKey}`) ?? null;
+    // 2. Otherwise an exact, unshared name — and remember it from now on.
+    if (!staffMemberId) {
+      if (ambiguousNames.has(nameKey)) sharedNames.push(employeeName);
+      else {
+        staffMemberId = nameToId.get(nameKey) ?? null;
+        if (staffMemberId) {
+          newLinks.push({ location_id: locationId, push_key: pushKey, push_employee_name: employeeName, staff_member_id: staffMemberId });
+        }
+      }
+    }
+    employees.push({ employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey });
+  }
+
+  if (newLinks.length) {
+    const { error: linkErr } = await admin
+      .from('push_employee_links')
+      .upsert(newLinks, { onConflict: 'location_id,push_key', ignoreDuplicates: true });
+    // Not fatal: the hours are matched this time either way.
+    if (linkErr) console.warn('[pushHours] remembering links failed:', linkErr.message);
   }
 
   const syncedAt = new Date().toISOString();
@@ -83,4 +139,69 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
     sharedNames,
     syncedAt,
   };
+}
+
+// Link (or unlink, staffMemberId = null) one Push employee to a Mise staff
+// member, then update the hours already kept so Calculate and the server's
+// payout checks both see the link straight away.
+export async function linkPushEmployee(
+  // deno-lint-ignore no-explicit-any
+  admin: any,
+  locationId: string,
+  pushKey: string,
+  employeeName: string,
+  staffMemberId: string | null,
+  userId: string,
+): Promise<{ updatedDays: number }> {
+  if (staffMemberId) {
+    const { error } = await admin
+      .from('push_employee_links')
+      .upsert({
+        location_id: locationId,
+        push_key: pushKey,
+        push_employee_name: employeeName,
+        staff_member_id: staffMemberId,
+        linked_by: userId,
+      }, { onConflict: 'location_id,push_key' });
+    if (error) throw new Error(`saving link failed: ${error.message}`);
+  } else {
+    const { error } = await admin
+      .from('push_employee_links')
+      .delete()
+      .eq('location_id', locationId)
+      .eq('push_key', pushKey);
+    if (error) throw new Error(`removing link failed: ${error.message}`);
+  }
+
+  // Hours kept for the last 120 days.
+  const since = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const { data: rows, error: rowsErr } = await admin
+    .from('push_hours')
+    .select('business_date, employees')
+    .eq('location_id', locationId)
+    .gte('business_date', since);
+  if (rowsErr) throw new Error(`hours lookup failed: ${rowsErr.message}`);
+
+  let updatedDays = 0;
+  for (const row of rows ?? []) {
+    const employees = (row.employees ?? []) as PushHoursEntry[];
+    let changed = false;
+    const next = employees.map((e) => {
+      const samePerson = entryKey(e) === pushKey ||
+        (!e.push_key && normalizeName(String(e.employee_name ?? '')) === normalizeName(employeeName));
+      if (!samePerson) return e;
+      if ((e.staff_member_id ?? null) === staffMemberId) return e;
+      changed = true;
+      return { ...e, staff_member_id: staffMemberId, push_key: pushKey };
+    });
+    if (!changed) continue;
+    const { error: upErr } = await admin
+      .from('push_hours')
+      .update({ employees: next })
+      .eq('location_id', locationId)
+      .eq('business_date', row.business_date);
+    if (upErr) throw new Error(`updating kept hours failed: ${upErr.message}`);
+    updatedDays++;
+  }
+  return { updatedDays };
 }

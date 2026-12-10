@@ -1,6 +1,6 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { canActOnLocation } from '../_shared/access.ts';
-import { syncPushHours } from '../_shared/pushHours.ts';
+import { applyLinks, linkPushEmployee, loadPushLinks, syncPushHours, type PushHoursEntry } from '../_shared/pushHours.ts';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -31,6 +31,8 @@ function restaurantToday(): string {
 //   mode 'refresh' (default): ask Push now, keep the result, return it.
 //   mode 'read': return the hours already kept for that date (no Push call);
 //                { stored: false } if there are none yet.
+//   mode 'link': remember that one Push employee (push_key) is a Mise staff
+//                member (staff_member_id, or null to unlink), for good.
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -41,7 +43,10 @@ Deno.serve(async (req: Request) => {
     });
 
   try {
-    let body: { location_id?: unknown; date?: unknown; mode?: unknown };
+    let body: {
+      location_id?: unknown; date?: unknown; mode?: unknown;
+      push_key?: unknown; employee_name?: unknown; staff_member_id?: unknown;
+    };
     try {
       body = await req.json();
     } catch {
@@ -49,7 +54,7 @@ Deno.serve(async (req: Request) => {
     }
     const locationId = typeof body.location_id === 'string' ? body.location_id : '';
     if (!UUID_RE.test(locationId)) throw new HttpError(400, 'location_id is required');
-    const mode = body.mode === 'read' ? 'read' : 'refresh';
+    const mode = body.mode === 'read' ? 'read' : body.mode === 'link' ? 'link' : 'refresh';
 
     const date = typeof body.date === 'string' && body.date ? body.date : restaurantToday();
     if (!DATE_RE.test(date) || isNaN(Date.parse(date))) {
@@ -82,6 +87,30 @@ Deno.serve(async (req: Request) => {
       throw new HttpError(403, 'This location does not belong to your account');
     }
 
+    // ── link: remember which Push employee is which staff member ────────────
+    if (mode === 'link') {
+      const pushKey = typeof body.push_key === 'string' ? body.push_key.trim() : '';
+      if (!/^(id|name):.+/.test(pushKey) || pushKey.length > 200) throw new HttpError(400, 'push_key is required');
+      const employeeName = typeof body.employee_name === 'string' ? body.employee_name.slice(0, 200) : '';
+      const staffMemberId = body.staff_member_id === null ? null
+        : typeof body.staff_member_id === 'string' && UUID_RE.test(body.staff_member_id) ? body.staff_member_id
+        : undefined;
+      if (staffMemberId === undefined) throw new HttpError(400, 'staff_member_id must be a staff id or null');
+      if (staffMemberId) {
+        const { data: staff, error: staffErr } = await admin
+          .from('staff_members')
+          .select('id')
+          .eq('id', staffMemberId)
+          .eq('location_id', locationId)
+          .maybeSingle();
+        if (staffErr) throw new Error(`staff lookup failed: ${staffErr.message}`);
+        if (!staff) throw new HttpError(400, 'That staff member is not at this location');
+      }
+      const { updatedDays } = await linkPushEmployee(admin, locationId, pushKey, employeeName, staffMemberId, user.id);
+      console.log('[sync-push-labour] link | location', locationId, '| key', pushKey, '| staff', staffMemberId, '| days updated', updatedDays);
+      return respond({ success: true, linked: !!staffMemberId, updated_days: updatedDays });
+    }
+
     // ── read: what's already kept for the date ───────────────────────────────
     if (mode === 'read') {
       const { data: row, error: rowErr } = await admin
@@ -92,8 +121,8 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
       if (rowErr) throw new Error(`hours lookup failed: ${rowErr.message}`);
       if (!row) return respond({ success: true, stored: false, date, employees: [] });
-      // deno-lint-ignore no-explicit-any
-      const employees = (row.employees ?? []) as any[];
+      // Links made after these hours were kept still apply.
+      const employees = applyLinks((row.employees ?? []) as PushHoursEntry[], await loadPushLinks(admin, locationId));
       return respond({
         success: true,
         stored: true,

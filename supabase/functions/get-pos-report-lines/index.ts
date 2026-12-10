@@ -72,8 +72,26 @@ Deno.serve(async (req: Request) => {
       .maybeSingle();
     if (repErr) throw new Error(`report lookup failed: ${repErr.message}`);
     if (!report) {
-      console.log('[get-pos-report-lines] location', locationId, '| date', date, '| no confirmed report');
-      return respond({ report_id: null, lines: [], bar_pots: [], bar_to_house_pct: 0 });
+      // Tell the GM why nothing loaded: nothing uploaded, or not confirmed yet.
+      const { data: pending, error: pendErr } = await admin
+        .from('pos_reports')
+        .select('id, status')
+        .eq('location_id', locationId)
+        .eq('business_date', date)
+        .in('status', ['uploaded', 'parsed', 'needs_review'])
+        .limit(1);
+      if (pendErr) throw new Error(`pending report lookup failed: ${pendErr.message}`);
+      const waiting = (pending ?? []).length > 0;
+      const waitingStatus = waiting ? String(pending![0].status) : null;
+      console.log('[get-pos-report-lines] location', locationId, '| date', date, '| no confirmed report | waiting', waitingStatus);
+      return respond({
+        report_id: null,
+        report_status: waiting ? 'waiting' : 'none',
+        waiting_report_status: waitingStatus,
+        lines: [],
+        bar_pots: [],
+        bar_to_house_pct: 0,
+      });
     }
 
     const { data: rows, error: linesErr } = await admin
@@ -112,6 +130,7 @@ Deno.serve(async (req: Request) => {
     console.log('[get-pos-report-lines] location', locationId, '| date', date, '| report', report.id, '| lines', lines.length, '| bar pots', barPots.length);
     return respond({
       report_id: report.id,
+      report_status: 'loaded',
       lines,
       bar_pots: barPots,
       bar_to_house_pct: Number(loc?.bar_to_house_pct ?? 0),
