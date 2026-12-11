@@ -62,20 +62,20 @@ function clean(row: unknown[]): string[] {
 }
 
 // Split every cell on whitespace: a PDF line may hold several values in one
-// cell ("TIPS 12 82.43"). The label is the leading run of non-numeric words.
+// cell ("TIPS 12 82.43"). The label runs up to the last word with a letter in
+// it, so a tender like "$10 GC 5 10.00 0.00 10.00" (a gift card) keeps "$10 GC"
+// as its label instead of being read as a row of numbers.
 function splitLabelAndNumbers(cells: string[]): { label: string; nums: number[] } {
   const words = cells.flatMap((c) => c.split(/\s+/)).filter((w) => w !== '');
-  const labelParts: string[] = [];
+  let lastWord = -1;
+  words.forEach((w, i) => { if (/[a-z]/i.test(w)) lastWord = i; });
+  const label = words.slice(0, lastWord + 1).join(' ');
   const nums: number[] = [];
-  for (const w of words) {
+  for (const w of words.slice(lastWord + 1)) {
     const n = toCents(w);
-    if (n === null) {
-      if (nums.length === 0) labelParts.push(w);
-    } else {
-      nums.push(n);
-    }
+    if (n !== null) nums.push(n);
   }
-  return { label: labelParts.join(' '), nums };
+  return { label, nums };
 }
 
 // Header: "1 | AM BAR | 07"  or  "1 AM BAR 07"
