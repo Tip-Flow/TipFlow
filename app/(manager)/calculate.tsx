@@ -46,6 +46,7 @@ const MUTED = '#6b7a74';
 const WHITE = '#e8f0ec';
 const BORDER = '#1f3028';
 const RED = '#ef4444';
+const GREEN = '#22c55e';
 
 // ─── Desktop table column widths ─────────────────────────────────────────────
 const COL_SALES = 80;
@@ -140,6 +141,8 @@ interface ActiveShift {
   name: string;
   date: string;
   staffCount: number;
+  /** Mise built this night when the end-of-night report was confirmed. */
+  fromReport?: boolean;
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -259,6 +262,7 @@ function computeSquirrelSalesMap(
 type PopupButton = { text?: string; onPress?: () => void; style?: 'default' | 'cancel' | 'destructive' };
 
 // Alert.alert is skipped by browsers, so on web use the browser's own pop-ups.
+const showAlertFn = (title: string, message?: string, buttons?: PopupButton[]) => showAlert(title, message, buttons);
 function showAlert(title: string, message?: string, buttons?: PopupButton[]) {
   if (Platform.OS !== 'web') {
     Alert.alert(title, message, buttons);
@@ -356,6 +360,10 @@ export default function CalculateScreen() {
   const correctionLoadingRef = useRef<string | null>(null);
   const [loadingShift, setLoadingShift] = useState(false);
   const loadSeqRef = useRef(0);
+  // After a night with a confirmed report loads, Mise calculates it straight
+  // away so the GM only has to review. autoNote says what (if anything) needs a look.
+  const autoCalcRef = useRef(false);
+  const [autoNote, setAutoNote] = useState<{ ok: boolean; text: string } | null>(null);
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
   const [onlyWorked, setOnlyWorked] = useState(true);
@@ -493,7 +501,7 @@ export default function CalculateScreen() {
     try {
       const { data } = await supabase
         .from('shifts')
-        .select('id, name, date, tip_allocations(id)')
+        .select('id, name, date, pos_source, tip_allocations(id)')
         .eq('location_id', locId)
         .eq('status', 'active')
         .order('date', { ascending: false });
@@ -504,6 +512,7 @@ export default function CalculateScreen() {
           name: s.name,
           date: s.date,
           staffCount: (s.tip_allocations ?? []).length,
+          fromReport: s.pos_source === 'report',
         })),
       );
     } catch (err) {
@@ -516,6 +525,15 @@ export default function CalculateScreen() {
   useEffect(() => {
     if (locationId) fetchActiveShifts(locationId);
   }, [locationId, fetchActiveShifts]);
+
+  // Runs once the loaded night's figures are on the page (see handleLoadShift).
+  useEffect(() => {
+    if (loadingShift || !autoCalcRef.current) return;
+    autoCalcRef.current = false;
+    setAutoNote({ ok: true, text: 'Mise filled in this night from the end-of-night report and Push and calculated it. Check the results below, then Save & Pay Out.' });
+    handleCalculate(true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadingShift, servers, supportStaff, barPots, barHours, reportCheck]);
 
   // Opened with ?correct=<shift id>: load that paid shift to correct it.
   useEffect(() => {
@@ -993,6 +1011,8 @@ export default function CalculateScreen() {
     // typed or calculated is wiped by a load finishing late.
     const seq = ++loadSeqRef.current;
     setLoadingShift(true);
+    setAutoNote(null);
+    autoCalcRef.current = false;
     try {
       const { data: allocs } = await supabase
         .from('tip_allocations')
@@ -1149,6 +1169,9 @@ export default function CalculateScreen() {
         const roundedSales = Math.round(totalSales * 100) / 100;
         console.log('[Calculate] Squirrel sales pre-filled for', squirrelStaffCount, 'staff — total:', roundedSales);
       }
+      // A night with a confirmed report: calculate it now, so the GM reviews
+      // the results instead of pressing Calculate (not when correcting).
+      if (reportStaffCount > 0 && !correctionLoadingRef.current) autoCalcRef.current = true;
     } catch (err) {
       showAlert('Failed to load shift', err instanceof Error ? err.message : String(err));
     } finally {
@@ -1158,8 +1181,13 @@ export default function CalculateScreen() {
 
 
   // ── Calculate ─────────────────────────────────────────────────────────────
-  function handleCalculate() {
-    console.log("Calculate tapped");
+  function handleCalculate(quiet = false) {
+    console.log("Calculate tapped", quiet ? '(automatic)' : '');
+    if (!quiet) setAutoNote(null);
+    // Automatic run: nothing pops up; what needs a look is shown on the page.
+    const showAlert: typeof showAlertFn = quiet
+      ? (title: string, message?: string) => { setAutoNote({ ok: false, text: `${title}: ${message ?? ''}` }); }
+      : showAlertFn;
     console.log('[Calculate] shiftName:', JSON.stringify(shiftName), '| servers:', servers.length, '| support:', supportStaff.length);
     console.log('[Calculate] server data:', JSON.stringify(servers.map(s => ({ name: s.name, included: s.included, sales: s.sales, tips: s.tipsEarned, hours: s.hoursWorked }))));
     if (!shiftName.trim()) {
@@ -1256,39 +1284,47 @@ export default function CalculateScreen() {
             'Calculate anyway?',
           [
             { text: 'Cancel', style: 'cancel' },
-            { text: 'Calculate', onPress: checkLongShiftsThenRun },
+            { text: 'Calculate', onPress: () => checkLongShiftsThenRun() },
           ],
         );
         return;
       }
     }
 
-    checkLongShiftsThenRun();
+    checkLongShiftsThenRun(quiet);
   }
 
   // A flag, not a block: under 30 minutes or over 12 hours is worth a look in Push.
-  function checkLongShiftsThenRun() {
+  function checkLongShiftsThenRun(quiet = false) {
     const crew = barCrew();
     const long = [
       ...servers.filter((s) => s.included).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
       ...supportStaff.filter((s) => s.included && !barCrewIds.has(s.id)).map((s) => ({ name: s.name, h: parseFloat(s.hoursWorked) || 0 })),
       ...crew.map((c) => ({ name: c.name, h: c.hours })),
     ].filter((p) => isOddHours(p.h));
+    if (long.length > 0 && quiet) {
+      runCalculation(true);
+      setAutoNote({ ok: false, text: `Check these hours in Push: ${long.map((p) => `${p.name} ${p.h}h`).join(', ')}` });
+      return;
+    }
     if (long.length > 0) {
       showAlert(
         'Check these hours',
         `${long.map((p) => `${p.name}: ${p.h}h${p.h < ODD_HOURS_MIN ? ' (under 30 min)' : ' (over 12h)'}`).join('\n')}\n\nCheck these punches in Push. Calculate anyway?`,
         [
           { text: 'Cancel', style: 'cancel' },
-          { text: 'Calculate anyway', onPress: runCalculation },
+          { text: 'Calculate anyway', onPress: () => runCalculation() },
         ],
       );
       return;
     }
-    runCalculation();
+    runCalculation(quiet);
   }
 
-  function runCalculation() {
+  function runCalculation(quiet = false) {
+    const showAlert: typeof showAlertFn = quiet
+      ? (title: string, message?: string) => { setAutoNote({ ok: false, text: `${title}: ${message ?? ''}` }); }
+      : showAlertFn;
     const activeServers = servers.filter((s) => s.included);
     try {
       const serverInputs = activeServers.map((s) => ({
@@ -1939,6 +1975,11 @@ export default function CalculateScreen() {
                     <Text style={styles.pendingMeta}>
                       {formatDate(shift.date)} · {shift.staffCount} staff
                     </Text>
+                    {shift.fromReport && (
+                      <Text style={[styles.pendingMeta, { color: GREEN }]}>
+                        Built from the end-of-night report · ready to review
+                      </Text>
+                    )}
                   </View>
                   <Pressable
                     style={[
@@ -1950,7 +1991,7 @@ export default function CalculateScreen() {
                       styles.loadBtnText,
                       activeShiftId === shift.id && styles.loadBtnTextActive,
                     ]}>
-                      {activeShiftId === shift.id ? '✓ Loaded' : 'Load →'}
+                      {activeShiftId === shift.id ? '✓ Loaded' : shift.fromReport ? 'Review →' : 'Load →'}
                     </Text>
                   </Pressable>
                 </View>
@@ -1966,6 +2007,18 @@ export default function CalculateScreen() {
           <Text style={styles.loadedBannerText}>
             ✓ Editing: {shiftName} — complete the fields below and calculate
           </Text>
+        </View>
+      )}
+      {autoNote && !correction && (
+        <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 12, borderWidth: 1, borderColor: autoNote.ok ? GREEN : AMBER }]}>
+          <Text style={{ color: autoNote.ok ? GREEN : AMBER, fontWeight: '700', lineHeight: 20 }}>
+            {autoNote.ok ? '✓ ' : '⚠ '}{autoNote.text}
+          </Text>
+          {!autoNote.ok && (
+            <Text style={{ color: MUTED, marginTop: 6, lineHeight: 19 }}>
+              Fix this below, then press Calculate Tips.
+            </Text>
+          )}
         </View>
       )}
       {correction && (
@@ -2323,7 +2376,7 @@ export default function CalculateScreen() {
       )}
 
       {/* Calculate Button */}
-      <Pressable style={styles.calcBtn} onPress={handleCalculate}>
+      <Pressable style={styles.calcBtn} onPress={() => handleCalculate()}>
         <Text style={styles.calcBtnText}>Calculate</Text>
       </Pressable>
     </>

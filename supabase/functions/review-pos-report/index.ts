@@ -24,6 +24,64 @@ class HttpError extends Error {
 //   confirm -> approve the report so Calculate can use it
 //   reopen  -> undo a confirmation, e.g. to fix a match
 //   list    -> the location's recent reports (needs location_id instead of report_id)
+// ── Build the night from a confirmed report ─────────────────────────────────
+// One shift per night: if the GM already made a shift for this date, Mise
+// leaves it alone. Otherwise it makes one named after the night, with everyone
+// on the report on it (servers with their sales; bartenders on each bar).
+// Calculate fills in tips from the report and hours from Push when it opens.
+// deno-lint-ignore no-explicit-any
+async function buildNightFromReport(admin: any, locationId: string, reportId: string, date: string, userId: string) {
+  const { data: existing } = await admin
+    .from('shifts').select('id').eq('location_id', locationId).eq('date', date).limit(1);
+  if ((existing ?? []).length > 0) return null;
+
+  const { data: lines, error: linesErr } = await admin
+    .from('pos_report_lines')
+    .select('staff_member_id, account_kind, bar_staff_ids, net_sales_cents')
+    .eq('report_id', reportId);
+  if (linesErr) throw new Error(`report lines lookup failed: ${linesErr.message}`);
+
+  const servers = new Map<string, number>();
+  const bar = new Set<string>();
+  for (const l of lines ?? []) {
+    const kind = l.account_kind ?? 'staff';
+    if (kind === 'staff' && l.staff_member_id) {
+      servers.set(l.staff_member_id, (servers.get(l.staff_member_id) ?? 0) + (l.net_sales_cents ?? 0));
+    } else if (kind === 'bar') {
+      for (const id of (l.bar_staff_ids ?? []) as string[]) bar.add(id);
+    }
+  }
+  for (const id of servers.keys()) bar.delete(id);
+
+  const name = new Date(`${date}T12:00:00Z`).toLocaleDateString('en-CA', {
+    weekday: 'short', month: 'short', day: 'numeric', timeZone: 'UTC',
+  });
+  const { data: shift, error: shiftErr } = await admin
+    .from('shifts')
+    .insert({ location_id: locationId, date, name, total_tips: 0, total_sales: 0, status: 'active', pos_source: 'report' })
+    .select('id')
+    .single();
+  if (shiftErr) throw new Error(`shift insert failed: ${shiftErr.message}`);
+
+  const stubs = [
+    ...[...servers].map(([staffId, sales]) => ({
+      shift_id: shift.id, staff_id: staffId, hours_worked: 0, role_weight: 1.0, server_sales: sales, calculated_amount: 0,
+    })),
+    ...[...bar].map((staffId) => ({
+      shift_id: shift.id, staff_id: staffId, hours_worked: 0, role_weight: 0, calculated_amount: 0,
+    })),
+  ];
+  if (stubs.length) {
+    const { error: stubErr } = await admin.from('tip_allocations').insert(stubs);
+    if (stubErr) {
+      await admin.from('shifts').delete().eq('id', shift.id);
+      throw new Error(`people insert failed: ${stubErr.message}`);
+    }
+  }
+  console.log('[review-pos-report] built night for', date, 'by', userId);
+  return { shiftId: shift.id as string, people: stubs.length };
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -234,6 +292,16 @@ Deno.serve(async (req: Request) => {
         throw new Error(`confirm failed: ${confErr.message}`);
       }
       console.log('[review-pos-report] confirmed', reportId, '| location', locationId, '| date', report.business_date);
+
+      // Build the night for the GM: a shift ready to review in Calculate,
+      // with everyone on the report switched on. Hours come from Push when it
+      // is opened. Never fatal: the report is confirmed either way.
+      try {
+        const built = await buildNightFromReport(admin, locationId, reportId, String(report.business_date), user.id);
+        if (built) console.log('[review-pos-report] night built', built.shiftId, '|', built.people, 'people');
+      } catch (e) {
+        console.warn('[review-pos-report] could not build the night:', e instanceof Error ? e.message : String(e));
+      }
     }
 
     // ── delete: take a report out, e.g. to upload a corrected one ──────────────
@@ -252,6 +320,17 @@ Deno.serve(async (req: Request) => {
           throw new HttpError(409, 'Someone on this night has already been paid, so this report can\'t be deleted.');
         }
       }
+      // A night Mise built from this report and nobody has saved yet goes with it.
+      const { data: autoShifts } = await admin
+        .from('shifts').select('id')
+        .eq('location_id', locationId).eq('date', report.business_date)
+        .eq('status', 'active').eq('pos_source', 'report');
+      for (const sh of autoShifts ?? []) {
+        await admin.from('tip_allocations').delete().eq('shift_id', sh.id).is('paid_at', null).is('eft_ref', null);
+        const { error: shDelErr } = await admin.from('shifts').delete().eq('id', sh.id).eq('status', 'active');
+        if (shDelErr) console.warn('[review-pos-report] built night not removed:', shDelErr.message);
+      }
+
       const { data: full } = await admin.from('pos_reports').select('storage_path').eq('id', reportId).maybeSingle();
       const { error: delErr } = await admin.from('pos_reports').delete().eq('id', reportId);
       if (delErr) throw new Error(`delete failed: ${delErr.message}`);
