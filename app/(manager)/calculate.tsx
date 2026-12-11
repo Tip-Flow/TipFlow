@@ -354,6 +354,8 @@ export default function CalculateScreen() {
   const [correction, setCorrection] = useState<{ id: string; name: string; date: string } | null>(null);
   const [correctionReason, setCorrectionReason] = useState('');
   const correctionLoadingRef = useRef<string | null>(null);
+  const [loadingShift, setLoadingShift] = useState(false);
+  const loadSeqRef = useRef(0);
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
   const [onlyWorked, setOnlyWorked] = useState(true);
@@ -986,16 +988,31 @@ export default function CalculateScreen() {
    // ── Load a pending shift into the calculation form ────────────────────────
   async function handleLoadShift(shift: ActiveShift) {
     console.log('[Calculate] Load tapped for shift:', shift.id);
+    // Loading asks Push and the report, which can take a few seconds. The form
+    // is locked meanwhile, and only the latest load fills it in, so nothing
+    // typed or calculated is wiped by a load finishing late.
+    const seq = ++loadSeqRef.current;
+    setLoadingShift(true);
     try {
       const { data: allocs } = await supabase
         .from('tip_allocations')
-        .select('staff_id, server_sales, hours_worked')
+        .select('staff_id, server_sales, hours_worked, tips_kept, total_tip_out')
         .eq('shift_id', shift.id);
 
-      const allocMap: Record<string, { server_sales: number; hours_worked: number }> = {};
+      // What was saved for this shift before (sales, tips typed in, hours),
+      // so reopening it, e.g. to correct it, shows the same figures.
+      const allocMap: Record<string, { server_sales: number; hours_worked: number; tips_cents: number }> = {};
       for (const a of allocs ?? []) {
-        allocMap[a.staff_id] = { server_sales: a.server_sales ?? 0, hours_worked: a.hours_worked ?? 0 };
+        allocMap[a.staff_id] = {
+          server_sales: a.server_sales ?? 0,
+          hours_worked: Number(a.hours_worked ?? 0),
+          tips_cents: Math.round(Number(a.tips_kept ?? 0) + Number(a.total_tip_out ?? 0)),
+        };
       }
+      const savedHours = (id: string): string => {
+        const h = allocMap[id]?.hours_worked ?? 0;
+        return h > 0 ? String(h) : '';
+      };
 
       // Push hours for this shift's own date: always ask Push fresh when a
       // shift is opened (a punch may have been fixed since the nightly sync),
@@ -1038,6 +1055,7 @@ export default function CalculateScreen() {
         Object.assign(reportMap, loaded.reportMap);
         pots = loaded.pots;
       }
+      if (seq !== loadSeqRef.current) return; // a newer load took over
       setReportValues(reportMap);
       const reportStaffCount = Object.keys(reportMap).length;
       const reportLines = Object.entries(reportMap).map(([staffId, r]) => ({ staffId, tipsCents: r.tipsCents }));
@@ -1090,8 +1108,10 @@ export default function CalculateScreen() {
             ...s,
             included: crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow),
             sales,
-            tipsEarned: reportRow ? centsToDisplay(reportRow.tipsCents) : '',
-            hoursWorked: hrs !== undefined ? String(hrs) : '',
+            tipsEarned: reportRow
+              ? centsToDisplay(reportRow.tipsCents)
+              : (allocMap[s.id]?.tips_cents ?? 0) > 0 ? centsToDisplay(allocMap[s.id].tips_cents) : '',
+            hoursWorked: hrs !== undefined ? String(hrs) : savedHours(s.id),
           };
         }),
       );
@@ -1108,7 +1128,7 @@ export default function CalculateScreen() {
             // A report line with sales but no tips (e.g. a bartender who rang in
             // one item) doesn't switch them on by itself.
             included: !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
-            hoursWorked: hrs !== undefined ? String(hrs) : '',
+            hoursWorked: hrs !== undefined ? String(hrs) : savedHours(s.id),
             reportTipsCents: reportRow ? reportRow.tipsCents : 0,
           };
         }),
@@ -1131,6 +1151,8 @@ export default function CalculateScreen() {
       }
     } catch (err) {
       showAlert('Failed to load shift', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === loadSeqRef.current) setLoadingShift(false);
     }
   }
 
@@ -1454,7 +1476,10 @@ export default function CalculateScreen() {
     held: { flags: Record<string, { name: string; changes: string[] }>; reason: string } | null,
     off: { people: Array<{ id: string; name: string; why: string }>; reason: string } | null = null,
   ) {
-    if (!summary || !housePoolAllocations || !barResult || !locationId) return;
+    if (!summary || !housePoolAllocations || !barResult || !locationId) {
+      showAlert('Calculate again', 'The figures changed after the last calculation. Press Calculate Tips, check the results, then save.');
+      return;
+    }
 
     // Support staff who earned tips on their own report account (e.g. the bar
     // pot). They're paid those tips as-is, on top of any tip-out or pool share.
@@ -2536,8 +2561,16 @@ export default function CalculateScreen() {
             <Text style={styles.subtitle}>Enter each server's sales and tips earned</Text>
           </View>
 
-          {formPanel}
-          {resultsPanel}
+          {loadingShift && (
+            <View style={[styles.loadedBanner, { flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+              <ActivityIndicator color={BLUE} />
+              <Text style={styles.loadedBannerText}>Loading this shift: hours from Push and the end-of-night report…</Text>
+            </View>
+          )}
+          <View pointerEvents={loadingShift ? 'none' : 'auto'} style={{ gap: 20, opacity: loadingShift ? 0.45 : 1 }}>
+            {formPanel}
+            {resultsPanel}
+          </View>
 
         </ScrollView>
       </KeyboardAvoidingView>

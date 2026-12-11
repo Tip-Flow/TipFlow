@@ -16,7 +16,7 @@ import { supabase } from '../../lib/supabase';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { getDailyQuote, Quote } from '../../lib/quotes';
 import { PayoutStatement, type Breakdown, type Statement } from '../../components/PayoutStatement';
-import { StaffCorrections } from '../../components/StaffCorrections';
+import { StaffCorrections, type CorrectionTotals } from '../../components/StaffCorrections';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -92,6 +92,7 @@ export default function MyTipsScreen() {
   const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [corrKey, setCorrKey] = useState(0);
+  const [corrTotals, setCorrTotals] = useState<CorrectionTotals>({ owedCents: 0, repaidCents: 0 });
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>('history');
   // "I worked but wasn't included": tells the owner/regional manager.
@@ -354,11 +355,17 @@ export default function MyTipsScreen() {
                 {hero.staffName} · {hero.locationName}
               </Text>
               <Text style={styles.heroAmount}>
-                ${centsToStr(hero.totalCents)}
+                ${centsToStr(Math.max(0, hero.totalCents - corrTotals.repaidCents))}
               </Text>
               <Text style={styles.heroMeta}>
                 CAD earned · {hero.shiftCount} shift{hero.shiftCount !== 1 ? 's' : ''} paid
+                {corrTotals.repaidCents > 0 ? ` · after ${'$' + centsToStr(corrTotals.repaidCents)} repaid` : ''}
               </Text>
+              {corrTotals.owedCents > 0 && (
+                <Text style={[styles.heroMeta, { color: '#f59e0b', marginTop: 4 }]}>
+                  ${centsToStr(corrTotals.owedCents)} still to repay: it comes off your next payout
+                </Text>
+              )}
 
               <View style={styles.divider} />
 
@@ -371,7 +378,7 @@ export default function MyTipsScreen() {
             </View>
 
             {/* Top-ups and repayment requests (the employee accepts or disputes) */}
-            <StaffCorrections refreshKey={corrKey} onChanged={loadData} />
+            <StaffCorrections refreshKey={corrKey} onChanged={loadData} onTotals={setCorrTotals} />
 
             <Pressable onPress={openMissed} style={styles.missedBtn}>
               <Text style={styles.missedBtnText}>🙋 I worked but wasn't included</Text>

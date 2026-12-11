@@ -177,12 +177,6 @@ export default function RegionalOverview() {
           icon: '📈',
           accent: BLUE,
         },
-        {
-          label: 'House Pool Balance',
-          value: '$' + Math.round(kpi.housePoolTotal / 100).toLocaleString('en-CA'),
-          icon: '🏦',
-          accent: AMBER,
-        },
       ]
     : [];
 

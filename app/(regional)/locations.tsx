@@ -410,13 +410,6 @@ export default function RegionalLocations() {
                       <Text style={styles.statValue}>{loc.staffTotal}</Text>
                       <Text style={styles.statLabel}>Staff Total</Text>
                     </View>
-                    <View style={styles.statDivider} />
-                    <View style={styles.statItem}>
-                      <Text style={[styles.statValue, { color: AMBER }]}>
-                        ${(loc.housePoolCents / 100).toFixed(0)}
-                      </Text>
-                      <Text style={styles.statLabel}>House Pool</Text>
-                    </View>
                   </View>
 
                   <View style={styles.divider} />

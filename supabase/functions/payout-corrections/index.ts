@@ -227,7 +227,7 @@ Deno.serve(async (req: Request) => {
       if (!UUID_RE.test(locationId)) throw new HttpError(400, 'location_id is required');
       if (!(await canActOnLocation(admin, user, locationId))) throw new HttpError(403, 'This location does not belong to your account');
       const { data, error } = await admin.from('payout_adjustments')
-        .select('id, shift_id, staff_id, kind, amount_cents, paid_before_cents, corrected_cents, reason, flags, status, proposed_by, proposed_at, decided_at, decision_note, staff_responded_at, staff_note, recovered_cents')
+        .select('id, shift_id, staff_id, kind, amount_cents, paid_before_cents, corrected_cents, reason, flags, status, proposed_by, proposed_at, decided_at, decision_note, staff_responded_at, staff_note, recovered_cents, topup_allocation_id')
         .eq('location_id', locationId).order('proposed_at', { ascending: false }).limit(200);
       if (error) throw new Error(`corrections lookup failed: ${error.message}`);
       // deno-lint-ignore no-explicit-any
@@ -248,7 +248,7 @@ Deno.serve(async (req: Request) => {
       return respond({
         can_review: await canEditRules(admin, user, locationId),
         me: user.id,
-        corrections: rows.map((r) => ({ ...r, staff_name: names.get(r.staff_id) ?? 'Unknown', shift: shifts.get(r.shift_id) ?? '' })),
+        corrections: rows.map(({ topup_allocation_id: _t, ...r }) => ({ ...r, staff_name: names.get(r.staff_id) ?? 'Unknown', shift: shifts.get(r.shift_id) ?? '' })),
       });
     }
 

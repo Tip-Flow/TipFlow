@@ -53,7 +53,14 @@ function statusText(c: Correction): { text: string; color: string } {
  * The employee's corrections: top-ups paid to them, and repayment requests
  * they accept or dispute. Nothing is taken from their pay unless they accept.
  */
-export function StaffCorrections({ refreshKey = 0, onChanged }: { refreshKey?: number; onChanged?: () => void }) {
+export type CorrectionTotals = { owedCents: number; repaidCents: number };
+
+export function StaffCorrections({ refreshKey = 0, onChanged, onTotals }: {
+  refreshKey?: number;
+  onChanged?: () => void;
+  /** What the employee still owes (accepted, not yet repaid) and has repaid. */
+  onTotals?: (t: CorrectionTotals) => void;
+}) {
   const [items, setItems] = useState<Correction[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [disputing, setDisputing] = useState<string | null>(null);
@@ -63,8 +70,16 @@ export function StaffCorrections({ refreshKey = 0, onChanged }: { refreshKey?: n
   const load = useCallback(async () => {
     const { data, error } = await supabase.functions.invoke('payout-corrections', { body: { action: 'my' } });
     if (error) { setItems([]); return; }
-    setItems((data?.corrections ?? []) as Correction[]);
-  }, []);
+    const rows = (data?.corrections ?? []) as Correction[];
+    setItems(rows);
+    const recoveries = rows.filter((c) => c.kind === 'recovery');
+    onTotals?.({
+      owedCents: recoveries
+        .filter((c) => c.status === 'accepted')
+        .reduce((t, c) => t + Math.max(0, c.amount_cents - (c.recovered_cents ?? 0)), 0),
+      repaidCents: recoveries.reduce((t, c) => t + (c.recovered_cents ?? 0), 0),
+    });
+  }, [onTotals]);
 
   useEffect(() => { load(); }, [load, refreshKey]);
 

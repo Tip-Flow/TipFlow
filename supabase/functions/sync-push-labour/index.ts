@@ -111,6 +111,13 @@ Deno.serve(async (req: Request) => {
       return respond({ success: true, linked: !!staffMemberId, updated_days: updatedDays });
     }
 
+    // ── a night that hasn't happened yet: nothing has been worked ────────────
+    // Push can return planned or salaried hours for future dates; they aren't
+    // hours worked, so Mise never uses them.
+    if (date > restaurantToday()) {
+      return respond({ success: true, stored: false, date, employees: [], future: true });
+    }
+
     // ── read: what's already kept for the date ───────────────────────────────
     if (mode === 'read') {
       const { data: row, error: rowErr } = await admin

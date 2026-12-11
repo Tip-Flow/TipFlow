@@ -305,7 +305,6 @@ export default function LocationDetail() {
             <KpiCard label="Tips This Week"  value={centsToCAD(kpi.tipsThisWeekCents)} accent={BLUE} />
             <KpiCard label="Total Staff"     value={String(kpi.totalStaff)}            accent={BLUE} />
             <KpiCard label="Active Shifts"   value={String(kpi.activeShifts)}          accent={AMBER} />
-            <KpiCard label="House Pool"      value={centsToCAD(kpi.housePoolCents)}    accent={AMBER} />
           </View>
         )}
 

@@ -155,9 +155,12 @@ function formatTimestamp(ts: string): string {
     ' ' + d.toLocaleTimeString('en-CA', { hour: '2-digit', minute: '2-digit' });
 }
 
+// Whole dollars show as $7; anything with cents shows them ($1.50), so a
+// payout is never shown rounded to an amount it isn't.
 function formatCents(cents: number): string {
-  const dollars = Math.round(cents / 100);
-  return '$' + dollars.toLocaleString('en-CA');
+  const c = Math.round(cents);
+  if (c % 100 === 0) return '$' + (c / 100).toLocaleString('en-CA');
+  return '$' + (c / 100).toLocaleString('en-CA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 function formatCentsExact(cents: number): string {
