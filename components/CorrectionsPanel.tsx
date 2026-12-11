@@ -127,7 +127,11 @@ export function CorrectionsPanel({ locationId, refreshKey = 0 }: { locationId: s
                 {it.kind === 'topup' ? '+' : '−'}{money(it.amount_cents)}
               </Text>
             </View>
-            <Text style={s.sub}>{it.shift} · had {money(it.paid_before_cents)}, should be {money(it.corrected_cents)}</Text>
+            <Text style={s.sub}>
+              {it.corrected_cents < 0 && it.paid_before_cents === 0
+                ? `${it.shift} · kept ${money(it.amount_cents)} more cash than they were owed`
+                : `${it.shift} · had ${money(it.paid_before_cents)}, should be ${money(it.corrected_cents)}`}
+            </Text>
             <Text style={s.body}>{it.kind === 'topup' ? 'Top-up' : 'Repayment'}: {it.reason}</Text>
             {it.flags?.map((f) => <Text key={f} style={s.flag}>⚠ {f}</Text>)}
             {it.kind === 'recovery' && it.recovered_cents > 0 && it.status !== 'recovered' && (

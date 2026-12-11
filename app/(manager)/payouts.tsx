@@ -19,6 +19,7 @@ import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { PayoutStatement, EFT_FEE_CENTS, type Breakdown, type Statement } from '../../components/PayoutStatement';
 import { CorrectionsPanel } from '../../components/CorrectionsPanel';
+import { HouseDebtsPanel } from '../../components/HouseDebtsPanel';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -834,6 +835,7 @@ export default function PayoutsScreen() {
         {/* Corrections to paid shifts */}
         {!loading && corrLocationId && (
           <View style={styles.historySection}>
+            <HouseDebtsPanel locationId={corrLocationId} refreshKey={corrRefresh} />
             <CorrectionsPanel locationId={corrLocationId} refreshKey={corrRefresh} />
             {paidShifts.length > 0 && (
               <View style={{ gap: 6 }}>

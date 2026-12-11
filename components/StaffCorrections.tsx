@@ -117,7 +117,9 @@ export function StaffCorrections({ refreshKey = 0, onChanged, onTotals }: {
         <View key={c.id} style={[s.card, { borderColor: AMBER }]}>
           <Text style={s.title}>Repayment request · {money(c.amount_cents)}</Text>
           <Text style={s.body}>
-            For {c.shift} you were paid {money(c.paid_before_cents)}, but it should have been {money(c.corrected_cents)}.
+            {c.corrected_cents < 0 && c.paid_before_cents === 0
+              ? `On ${c.shift} you kept ${money(c.amount_cents)} more cash than you were owed (from the end-of-night cash due).`
+              : `For ${c.shift} you were paid ${money(c.paid_before_cents)}, but it should have been ${money(c.corrected_cents)}.`}
           </Text>
           <Text style={s.body}>Reason: {c.reason}</Text>
           <Text style={s.sub}>

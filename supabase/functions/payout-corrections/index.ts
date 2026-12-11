@@ -31,6 +31,8 @@ const money = (c: number) => `$${(c / 100).toFixed(2)}`;
 //   settled   { adjustment_id, note? }                                                  owner/regional: repayment settled outside Mise
 //   my        {}                                                                        the signed-in employee
 //   respond   { adjustment_id, decision: 'accept'|'dispute', note? }                    the employee it's for
+//   house_debts { location_id }                                                         GM and up: people who kept more cash than they were owed
+//   house_debt  { allocation_id, choice: 'cash'|'next_payout' }                         GM and up: collected in cash, or ask to take it from their next payout
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   const respond = (body: object, status = 200) =>
@@ -221,6 +223,84 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    // ── owed to the house: kept more cash on the night than they were owed ──
+    // Calculate saves these as breakdown.owes_cents on a $0 payout. The GM
+    // either collected the cash, or asks the employee to accept it coming off
+    // their next payout (a repayment, like any other: they accept or dispute).
+    const HOUSE_DEBT_REASON = 'Kept more cash on the night than was owed';
+    if (action === 'house_debts') {
+      const locationId = typeof body.location_id === 'string' ? body.location_id : '';
+      if (!UUID_RE.test(locationId)) throw new HttpError(400, 'location_id is required');
+      if (!(await canActOnLocation(admin, user, locationId))) throw new HttpError(403, 'This location does not belong to your account');
+      const since = new Date(Date.now() - 90 * 86400000).toISOString().slice(0, 10);
+      const { data: shifts } = await admin.from('shifts').select('id, name, date')
+        .eq('location_id', locationId).gte('date', since).in('status', ['calculated', 'paid']);
+      const shiftMap = new Map<string, { name: string; date: string }>();
+      for (const sh of shifts ?? []) shiftMap.set(sh.id, { name: sh.name, date: sh.date });
+      if (shiftMap.size === 0) return respond({ debts: [] });
+      const { data: allocs, error: aErr } = await admin.from('tip_allocations')
+        .select('id, shift_id, staff_id, breakdown')
+        .in('shift_id', [...shiftMap.keys()])
+        .not('breakdown->owes_cents', 'is', null);
+      if (aErr) throw new Error(`debts lookup failed: ${aErr.message}`);
+      // deno-lint-ignore no-explicit-any
+      const owing = (allocs ?? []).filter((a: any) => Number(a.breakdown?.owes_cents ?? 0) > 0);
+      if (owing.length === 0) return respond({ debts: [] });
+      const { data: done } = await admin.from('payout_adjustments')
+        .select('shift_id, staff_id')
+        .eq('location_id', locationId).eq('kind', 'recovery').eq('reason', HOUSE_DEBT_REASON);
+      const handled = new Set((done ?? []).map((d: { shift_id: string; staff_id: string }) => `${d.shift_id}|${d.staff_id}`));
+      const open = owing.filter((a: { shift_id: string; staff_id: string }) => !handled.has(`${a.shift_id}|${a.staff_id}`));
+      const staffIds = [...new Set(open.map((a: { staff_id: string }) => a.staff_id))];
+      const names = new Map<string, string>();
+      if (staffIds.length) {
+        const { data: st } = await admin.from('staff_members').select('id, name').in('id', staffIds);
+        for (const x of st ?? []) names.set(x.id, x.name);
+      }
+      return respond({
+        // deno-lint-ignore no-explicit-any
+        debts: open.map((a: any) => ({
+          allocation_id: a.id,
+          staff_name: names.get(a.staff_id) ?? 'Unknown',
+          shift: `${shiftMap.get(a.shift_id)?.name ?? ''} · ${shiftMap.get(a.shift_id)?.date ?? ''}`,
+          owes_cents: Number(a.breakdown.owes_cents),
+        })),
+      });
+    }
+
+    if (action === 'house_debt') {
+      const allocationId = typeof body.allocation_id === 'string' ? body.allocation_id : '';
+      if (!UUID_RE.test(allocationId)) throw new HttpError(400, 'allocation_id is required');
+      const choice = body.choice === 'cash' ? 'cash' : body.choice === 'next_payout' ? 'next_payout' : '';
+      if (!choice) throw new HttpError(400, "choice must be 'cash' or 'next_payout'");
+      const { data: a } = await admin.from('tip_allocations').select('id, shift_id, staff_id, breakdown').eq('id', allocationId).maybeSingle();
+      if (!a) throw new HttpError(404, 'Payout not found');
+      const owes = Math.round(Number(a.breakdown?.owes_cents ?? 0));
+      if (!(owes > 0)) throw new HttpError(409, 'Nothing is owed on this payout');
+      const { data: shift } = await admin.from('shifts').select('id, name, date, location_id').eq('id', a.shift_id).single();
+      if (!(await canActOnLocation(admin, user, shift.location_id))) throw new HttpError(403, 'This shift is not at your location');
+      const { data: existing } = await admin.from('payout_adjustments').select('id')
+        .eq('shift_id', a.shift_id).eq('staff_id', a.staff_id).eq('kind', 'recovery').eq('reason', HOUSE_DEBT_REASON).limit(1);
+      if ((existing ?? []).length) throw new HttpError(409, 'This has already been dealt with');
+      const now = new Date().toISOString();
+      const { error: insErr } = await admin.from('payout_adjustments').insert({
+        location_id: shift.location_id, shift_id: a.shift_id, staff_id: a.staff_id, kind: 'recovery',
+        amount_cents: owes, paid_before_cents: 0, corrected_cents: -owes, reason: HOUSE_DEBT_REASON,
+        status: choice === 'cash' ? 'settled_offline' : 'awaiting_staff',
+        proposed_by: user.id, decided_by: user.id, decided_at: now,
+        decision_note: choice === 'cash' ? 'Collected in cash by the GM' : 'From the end-of-night cash due',
+      });
+      if (insErr) throw new Error(`saving failed: ${insErr.message}`);
+      const { data: person } = await admin.from('staff_members').select('name').eq('id', a.staff_id).maybeSingle();
+      await alert(shift.location_id,
+        choice === 'cash' ? `Cash collected: ${person?.name ?? ''}` : `Repayment requested: ${person?.name ?? ''}`,
+        choice === 'cash'
+          ? `${person?.name} handed back ${money(owes)} in cash for ${shift.name} · ${shift.date}.`
+          : `${person?.name} kept ${money(owes)} more cash than they were owed for ${shift.name} · ${shift.date}. They've been asked to accept it coming off their next payout.`,
+        a.staff_id, a.shift_id);
+      return respond({ success: true, status: choice === 'cash' ? 'settled_offline' : 'awaiting_staff' });
+    }
+
     // ── list ───────────────────────────────────────────────────────────────
     if (action === 'list') {
       const locationId = typeof body.location_id === 'string' ? body.location_id : '';
@@ -398,7 +478,9 @@ Deno.serve(async (req: Request) => {
           `${me.name} disputes repaying ${money(adj.amount_cents)} for ${shift?.name} · ${shift?.date}: "${n}"`, me.id, adj.shift_id);
         return respond({ success: true, status: 'disputed' });
       }
-      const consent = `I, ${me.name}, agree that I was overpaid ${money(adj.amount_cents)} for ${shift?.name} on ${shift?.date} ` +
+      const consent = (adj.reason === HOUSE_DEBT_REASON
+        ? `I, ${me.name}, agree that I kept ${money(adj.amount_cents)} more cash than I was owed for ${shift?.name} on ${shift?.date} `
+        : `I, ${me.name}, agree that I was overpaid ${money(adj.amount_cents)} for ${shift?.name} on ${shift?.date} `) +
         `(reason: ${adj.reason}) and authorise Mise to deduct ${money(adj.amount_cents)} from my next tip payout(s) until it is repaid. ` +
         `Accepted ${now}.`;
       await admin.from('payout_adjustments')
