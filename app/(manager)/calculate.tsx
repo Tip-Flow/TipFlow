@@ -16,7 +16,7 @@ import {
   View,
   SafeAreaView,
 } from 'react-native';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { supabase } from '@/lib/supabase';
 import { activeLocationMatch } from '@/lib/activeLocation';
@@ -347,6 +347,8 @@ export default function CalculateScreen() {
   const [linkTarget, setLinkTarget] = useState<PushEntry | null>(null);
   const [linkSearch, setLinkSearch] = useState('');
   const [linking, setLinking] = useState(false);
+  const [refreshingAll, setRefreshingAll] = useState(false);
+  const router = useRouter();
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
   const [onlyWorked, setOnlyWorked] = useState(true);
@@ -515,6 +517,15 @@ export default function CalculateScreen() {
     }, [locationId, fetchActiveShifts])
   );
   useWebFocus(useCallback(() => { if (locationId) fetchActiveShifts(locationId); }, [locationId, fetchActiveShifts]));
+
+  // Back on Calculate (e.g. after confirming the report in Daily Report):
+  // if tonight's sales & tips weren't loaded yet, check the report again.
+  const autoReportRef = useRef<() => void>(() => {});
+  autoReportRef.current = () => {
+    if (activeShiftId && reportStatus !== 'loaded') void refreshReport({ quiet: true });
+  };
+  useFocusEffect(useCallback(() => { autoReportRef.current(); }, []));
+  useWebFocus(useCallback(() => { autoReportRef.current(); }, []));
 
   // ── Update helpers ────────────────────────────────────────────────────────
   function updateServer(
@@ -766,6 +777,108 @@ export default function CalculateScreen() {
     return totalHours;
   }
 
+  // The confirmed end-of-night report for a date: sales & tips per matched
+  // staff member, and the bar pots. Also sets the report status line.
+  async function fetchReportFor(date: string): Promise<{ reportMap: Record<string, { salesCents: number; tipsCents: number }>; pots: BarPot[]; ok: boolean }> {
+    const reportMap: Record<string, { salesCents: number; tipsCents: number }> = {};
+    let pots: BarPot[] = [];
+    if (!locationId) return { reportMap, pots, ok: false };
+    try {
+      const { data: rep, error: repInvokeErr } = await supabase.functions.invoke('get-pos-report-lines', {
+        body: { location_id: locationId, date },
+      });
+      if (repInvokeErr) throw repInvokeErr;
+      const st = rep?.report_status;
+      setReportStatus(st === 'loaded' || st === 'waiting' || st === 'none' ? st : (rep?.report_id ? 'loaded' : 'none'));
+      const lines = (rep?.lines ?? []) as Array<{
+        staff_member_id: string;
+        net_sales_cents: number;
+        card_tips_cents: number;
+        cash_tips_cents: number;
+      }>;
+      for (const l of lines) {
+        // A person can have more than one account on a report: add them up.
+        const prev = reportMap[l.staff_member_id] ?? { salesCents: 0, tipsCents: 0 };
+        reportMap[l.staff_member_id] = {
+          salesCents: prev.salesCents + (l.net_sales_cents ?? 0),
+          tipsCents: prev.tipsCents + (l.card_tips_cents ?? 0) + (l.cash_tips_cents ?? 0),
+        };
+      }
+      pots = ((rep?.bar_pots ?? []) as Array<{
+        name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number;
+      }>).map((p) => ({
+        name: p.name,
+        staffIds: p.staff_ids ?? [],
+        salesCents: p.net_sales_cents ?? 0,
+        tipsCents: p.tips_cents ?? 0,
+      }));
+      return { reportMap, pots, ok: true };
+    } catch (repErr) {
+      setReportStatus('error');
+      console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
+      return { reportMap, pots, ok: false };
+    }
+  }
+
+  // Refresh the report: reload the confirmed end-of-night report for this
+  // shift's date (e.g. after the GM uploads or confirms it in Daily Report)
+  // and fill sales & tips from it.
+  async function refreshReport(opts: { quiet?: boolean } = {}): Promise<number> {
+    if (!activeShiftId) return 0;
+    const { reportMap, pots, ok } = await fetchReportFor(shiftDate);
+    if (!ok) {
+      if (!opts.quiet) showAlert('Report not loaded', 'Mise could not check the report for this date. Try again in a minute.');
+      return 0;
+    }
+    setReportValues(reportMap);
+    const reportLines = Object.entries(reportMap).map(([staffId, r]) => ({ staffId, tipsCents: r.tipsCents }));
+    setReportCheck(
+      reportLines.length > 0
+        ? { totalTipsCents: reportLines.reduce((sum, l) => sum + l.tipsCents, 0), lines: reportLines }
+        : null,
+    );
+    const crewIds = new Set(pots.flatMap((p) => p.staffIds));
+    setBarPots(pots);
+    setBarHours(() => {
+      const next: Record<string, string> = {};
+      for (const id of crewIds) if (pushHours[id] !== undefined) next[id] = String(pushHours[id]);
+      return next;
+    });
+    setServers((prev) => prev.map((s) => {
+      const row = reportMap[s.id];
+      if (!row) return crewIds.has(s.id) ? { ...s, included: false } : s;
+      return { ...s, included: true, sales: centsToDisplay(row.salesCents), tipsEarned: centsToDisplay(row.tipsCents) };
+    }));
+    setSupportStaff((prev) => prev.map((s) => {
+      const row = reportMap[s.id];
+      return {
+        ...s,
+        included: s.included || (!!row && row.tipsCents > 0),
+        reportTipsCents: row ? row.tipsCents : 0,
+      };
+    }));
+    setSummary(null);
+    const count = Object.keys(reportMap).length;
+    if (!opts.quiet || count > 0) {
+      triggerPushBanner(count > 0
+        ? `Report loaded for ${formatDate(shiftDate)}: sales & tips for ${count} staff${pots.length ? `, ${pots.length} bar${pots.length === 1 ? '' : 's'}` : ''}`
+        : `No confirmed report yet for ${formatDate(shiftDate)}`);
+    }
+    return count;
+  }
+
+  // One tap: fresh hours from Push and the latest confirmed report.
+  async function refreshEverything() {
+    if (!activeShiftId) return;
+    setRefreshingAll(true);
+    try {
+      await refreshFromPush();
+      await refreshReport();
+    } finally {
+      setRefreshingAll(false);
+    }
+  }
+
   // Link a Push person to a Mise staff member, once. Their hours load from
   // then on, every night, however the name is spelled.
   async function linkPushPerson(entry: PushEntry, staff: { id: string; name: string }) {
@@ -866,39 +979,9 @@ export default function CalculateScreen() {
           setTipRules(DEFAULT_TIP_RULES);
           setRulesInfo('Default rules (could not load the saved rules)');
         }
-        try {
-          const { data: rep, error: repInvokeErr } = await supabase.functions.invoke('get-pos-report-lines', {
-            body: { location_id: locationId, date: shift.date },
-          });
-          if (repInvokeErr) throw repInvokeErr;
-          const st = rep?.report_status;
-          setReportStatus(st === 'loaded' || st === 'waiting' || st === 'none' ? st : (rep?.report_id ? 'loaded' : 'none'));
-          const lines = (rep?.lines ?? []) as Array<{
-            staff_member_id: string;
-            net_sales_cents: number;
-            card_tips_cents: number;
-            cash_tips_cents: number;
-          }>;
-          for (const l of lines) {
-            // A person can have more than one account on a report: add them up.
-            const prev = reportMap[l.staff_member_id] ?? { salesCents: 0, tipsCents: 0 };
-            reportMap[l.staff_member_id] = {
-              salesCents: prev.salesCents + (l.net_sales_cents ?? 0),
-              tipsCents: prev.tipsCents + (l.card_tips_cents ?? 0) + (l.cash_tips_cents ?? 0),
-            };
-          }
-          pots = ((rep?.bar_pots ?? []) as Array<{
-            name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number;
-          }>).map((p) => ({
-            name: p.name,
-            staffIds: p.staff_ids ?? [],
-            salesCents: p.net_sales_cents ?? 0,
-            tipsCents: p.tips_cents ?? 0,
-          }));
-        } catch (repErr) {
-          setReportStatus('error');
-          console.warn('[Calculate] could not load end-of-night report:', repErr instanceof Error ? repErr.message : String(repErr));
-        }
+        const loaded = await fetchReportFor(shift.date);
+        Object.assign(reportMap, loaded.reportMap);
+        pots = loaded.pots;
       }
       setReportValues(reportMap);
       const reportStaffCount = Object.keys(reportMap).length;
@@ -1822,6 +1905,27 @@ export default function CalculateScreen() {
             <Text style={[styles.staffRole, { color: reportStatus === 'loaded' ? MUTED : AMBER }]}>
               {reportStatusText || 'Checking…'}
             </Text>
+          </View>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+            <Pressable
+              onPress={refreshEverything}
+              disabled={refreshingAll || refreshingPush}
+              style={{ paddingHorizontal: 12, paddingVertical: 8, backgroundColor: BLUE, borderRadius: 10 }}>
+              {refreshingAll ? <ActivityIndicator size="small" color={WHITE} /> : <Text style={{ color: WHITE, fontWeight: '700' }}>Refresh Push & report</Text>}
+            </Pressable>
+            <Pressable
+              onPress={() => refreshReport()}
+              disabled={refreshingAll}
+              style={{ paddingHorizontal: 12, paddingVertical: 8, borderColor: BLUE, borderWidth: 1, borderRadius: 10 }}>
+              <Text style={{ color: BLUE, fontWeight: '700' }}>Refresh report</Text>
+            </Pressable>
+            {reportStatus !== 'loaded' && (
+              <Pressable
+                onPress={() => router.push('/(manager)/reports')}
+                style={{ paddingHorizontal: 12, paddingVertical: 8, borderColor: BLUE, borderWidth: 1, borderRadius: 10 }}>
+                <Text style={{ color: BLUE, fontWeight: '700' }}>{reportStatus === 'waiting' ? 'Confirm in Daily Report' : 'Upload in Daily Report'}</Text>
+              </Pressable>
+            )}
           </View>
 
           {unlinkedPush.length > 0 && (
