@@ -264,7 +264,9 @@ export default function StaffScreen() {
   const [lastName, setLastName] = useState('');
   const [selectedRole, setSelectedRole] = useState<Role | null>(null);
   const [email, setEmail] = useState('');
+  const [sendInvite, setSendInvite] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [search, setSearch] = useState('');
   const [formError, setFormError] = useState('');
 
   // Remove staff state
@@ -357,40 +359,56 @@ export default function StaffScreen() {
     }
   }
 
-  async function handleSendInvite(member: StaffMember) {
-    if (!member.email) {
-      Alert.alert('No email', 'This staff member has no email address on file.');
-      return;
+  async function sendInviteNow(member: StaffMember, mail: string) {
+    setSendingInviteId(member.id);
+    try {
+      const { error: invErr, note } = await callInviteFunction({
+        id: member.id, name: member.name, role: member.role, email: mail,
+      });
+      await fetchStaff();
+      if (invErr) {
+        showToast(`Invite failed: ${invErr.message}`, true);
+      } else if (note) {
+        showToast(`${member.name} is already registered.`);
+      } else {
+        showToast(`Invite sent to ${member.name}!`);
+      }
+    } finally {
+      setSendingInviteId(null);
     }
+  }
+
+  async function handleSendInvite(member: StaffMember) {
     const isResend = !!member.inviteSentAt;
     const actionLabel = isResend ? 'Resend' : 'Send';
 
+    // Browsers skip Alert.alert, so use the browser's own pop-ups on web.
+    if (Platform.OS === 'web') {
+      let mail = member.email ?? '';
+      if (!mail) {
+        // Added without an invite: ask for their email now and keep it.
+        const typed = window.prompt(`Email address for ${member.name}?`) ?? '';
+        mail = typed.trim().toLowerCase();
+        if (!mail) return;
+        if (!mail.includes('@')) { window.alert("That email address doesn't look right."); return; }
+        const { error: emailErr } = await supabase.from('staff_members').update({ email: mail }).eq('id', member.id);
+        if (emailErr) { showToast(`Email not saved: ${emailErr.message}`, true); return; }
+      }
+      if (!window.confirm(`${actionLabel} a Mise account invite to ${member.name} at ${mail}?`)) return;
+      await sendInviteNow(member, mail);
+      return;
+    }
+
+    if (!member.email) {
+      Alert.alert('No email', 'This staff member has no email address yet. Add it from the web app, then send the invite.');
+      return;
+    }
     Alert.alert(
       `${actionLabel} Account Invite`,
       `${actionLabel} a Mise account invite to ${member.name} at ${member.email}?`,
       [
         { text: 'Cancel', style: 'cancel' },
-        {
-          text: `${actionLabel} Invite`,
-          onPress: async () => {
-            setSendingInviteId(member.id);
-            try {
-              const { error: invErr, note } = await callInviteFunction({
-                id: member.id, name: member.name, role: member.role, email: member.email!,
-              });
-              await fetchStaff();
-              if (invErr) {
-                showToast(`Invite failed: ${invErr.message}`, true);
-              } else if (note) {
-                showToast(`${member.name} is already registered.`);
-              } else {
-                showToast(`Invite sent to ${member.name}!`);
-              }
-            } finally {
-              setSendingInviteId(null);
-            }
-          },
-        },
+        { text: `${actionLabel} Invite`, onPress: () => { sendInviteNow(member, member.email!); } },
       ]
     );
   }
@@ -422,7 +440,7 @@ export default function StaffScreen() {
 
   function resetModal() {
     setFirstName(''); setLastName(''); setSelectedRole(null);
-    setEmail(''); setSaving(false); setFormError(''); setModalVisible(false);
+    setEmail(''); setSendInvite(true); setSaving(false); setFormError(''); setModalVisible(false);
   }
 
   async function handleAddStaff() {
@@ -433,7 +451,8 @@ export default function StaffScreen() {
     if (!first) { setFormError('Enter a first name.'); return; }
     if (!last)  { setFormError('Enter a last name.');  return; }
     if (!selectedRole) { setFormError('Select a role.'); return; }
-    if (!mail || !mail.includes('@')) { setFormError('Enter a valid email address.'); return; }
+    if (sendInvite && (!mail || !mail.includes('@'))) { setFormError('Enter a valid email address to send an invite.'); return; }
+    if (mail && !mail.includes('@')) { setFormError('Enter a valid email address, or leave it empty.'); return; }
     if (!locationId) { setFormError('No location found. Please try again.'); return; }
 
     setSaving(true);
@@ -442,7 +461,7 @@ export default function StaffScreen() {
         .from('staff_members')
         .insert({
           location_id: locationId, name: `${first} ${last}`, role: selectedRole,
-          email: mail, bank_linked: false, payout_method: 'eft',
+          email: mail || null, bank_linked: false, payout_method: 'eft',
         })
         .select('id').single();
 
@@ -455,6 +474,13 @@ export default function StaffScreen() {
       console.log('[Staff] inserted staff member:', inserted.id);
       resetModal();
       await fetchStaff();
+
+      // Added without an invite: they're on shifts and paid by cash or EFT
+      // once they sign up; the GM can send the invite later from this list.
+      if (!sendInvite) {
+        showToast(`${first} ${last} added. No invite sent.`);
+        return;
+      }
 
       const { error: inviteErr, note } = await callInviteFunction({
         id: inserted.id, name: `${first} ${last}`, role: selectedRole, email: mail,
@@ -477,6 +503,9 @@ export default function StaffScreen() {
     }
   }
 
+  const searchText = search.trim().toLowerCase();
+  const shownStaff = searchText ? staff.filter((m) => m.name.toLowerCase().includes(searchText)) : staff;
+
   // Add-staff sheet (bottom sheet)
   const addSheetContent = (
     <KeyboardAvoidingView
@@ -486,7 +515,9 @@ export default function StaffScreen() {
       <View style={styles.modalSheet}>
         <View style={styles.modalHandle} />
         <Text style={styles.modalTitle}>Add Staff Member</Text>
-        <Text style={styles.modalSubtitle}>They'll receive an email to create their Mise account.</Text>
+        <Text style={styles.modalSubtitle}>
+          {sendInvite ? "They'll receive an email to create their Mise account." : "They're added to Mise with no email sent. You can invite them later."}
+        </Text>
 
         <View style={styles.nameRow}>
           <View style={styles.nameHalf}>
@@ -515,13 +546,20 @@ export default function StaffScreen() {
           })}
         </View>
 
-        <Text style={styles.inputLabel}>Email address</Text>
+        <Text style={styles.inputLabel}>Email address{sendInvite ? '' : ' (optional)'}</Text>
         <TextInput style={styles.input} placeholder="alex@restaurant.com" placeholderTextColor={MUTED}
           value={email} onChangeText={setEmail} keyboardType="email-address"
           autoCapitalize="none" autoCorrect={false} returnKeyType="done" />
 
-        <View style={styles.inviteNote}>
-          <Text style={styles.inviteNoteText}>✉ An account invite will be emailed automatically after saving.</Text>
+        <View style={styles.roleGrid}>
+          <Pressable style={[styles.roleChip, sendInvite && styles.roleChipSelected]} onPress={() => setSendInvite(true)}>
+            <Text style={styles.roleIcon}>✉</Text>
+            <Text style={[styles.roleLabel, sendInvite && styles.roleLabelSelected]}>Send invite now</Text>
+          </Pressable>
+          <Pressable style={[styles.roleChip, !sendInvite && styles.roleChipSelected]} onPress={() => setSendInvite(false)}>
+            <Text style={styles.roleIcon}>➕</Text>
+            <Text style={[styles.roleLabel, !sendInvite && styles.roleLabelSelected]}>Add without invite</Text>
+          </Pressable>
         </View>
 
         {formError ? (
@@ -532,7 +570,7 @@ export default function StaffScreen() {
 
         <Pressable style={[styles.saveBtn, saving && styles.saveBtnDisabled]}
           onPress={handleAddStaff} disabled={saving}>
-          <Text style={styles.saveBtnText}>{saving ? 'Adding…' : 'Add & Send Invite'}</Text>
+          <Text style={styles.saveBtnText}>{saving ? 'Adding…' : sendInvite ? 'Add & Send Invite' : 'Add Without Invite'}</Text>
         </Pressable>
         <Pressable style={styles.cancelBtn} onPress={resetModal}>
           <Text style={styles.cancelBtnText}>Cancel</Text>
@@ -603,6 +641,16 @@ export default function StaffScreen() {
             </View>
           </View>
 
+          <TextInput
+            style={[styles.input, { marginBottom: 12 }]}
+            placeholder="Search staff by name"
+            placeholderTextColor={MUTED}
+            value={search}
+            onChangeText={setSearch}
+            autoCapitalize="none"
+            autoCorrect={false}
+          />
+
           {loading ? (
             <View style={styles.loadingWrap}>
               <ActivityIndicator size="large" color={BLUE} />
@@ -613,7 +661,7 @@ export default function StaffScreen() {
             </View>
           ) : isDesktop ? (
             <View style={styles.cardGrid}>
-              {staff.map(member => (
+              {shownStaff.map(member => (
                 <StaffGridCard key={member.id} member={member}
                   onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
               ))}
@@ -621,8 +669,8 @@ export default function StaffScreen() {
           ) : (
             <View style={styles.listCard}>
               <View style={styles.listDivider} />
-              {staff.map((member, index) => (
-                <StaffCard key={member.id} member={member} isLast={index === staff.length - 1}
+              {shownStaff.map((member, index) => (
+                <StaffCard key={member.id} member={member} isLast={index === shownStaff.length - 1}
                   onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
               ))}
             </View>

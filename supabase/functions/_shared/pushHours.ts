@@ -1,6 +1,20 @@
 // Pull one night's hours from Push for a location, match them to Mise staff,
 // and keep them (push_hours, plus the older single-day cache on locations).
 import { getEmployeeLabour } from './push.ts';
+import { namesLookAlike } from './names.ts';
+
+// Push positions Mise can turn into a role on its own. Anything else (managers,
+// chefs, unknown titles) is left for the GM to link or add by hand.
+const NEW_HIRE_ROLES: Record<string, string> = {
+  server: 'server', servers: 'server',
+  bartender: 'bartender', bartenders: 'bartender', bar: 'bartender',
+  runner: 'runner', runners: 'runner', busser: 'runner', bussers: 'runner', bus: 'runner',
+  host: 'host', hosts: 'host', hostess: 'host', hostesses: 'host',
+  kitchen: 'kitchen', cook: 'kitchen', 'line cook': 'kitchen', 'prep cook': 'kitchen', prep: 'kitchen', dishwasher: 'kitchen',
+};
+function newHireRole(positionName: string): string | null {
+  return NEW_HIRE_ROLES[String(positionName ?? '').toLowerCase().trim()] ?? null;
+}
 
 // Labour types that represent non-worked time — excluded from hour totals
 const NON_WORKED_TYPES = new Set(['vac', 'vacation', 'pto', 'holiday', 'stat', 'sick', 'leave']);
@@ -110,6 +124,40 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
       }
     }
     employees.push({ employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey });
+  }
+
+  // 3. New hires: someone who worked but isn't in Mise yet is added (no email,
+  // no invite) and linked by their Push id, so their hours count tonight.
+  // Only when the role is clear from Push and nobody in Mise has a name like
+  // theirs (that could be the same person under a preferred name: the GM links
+  // those). The GM is told in Alerts to check the name and role.
+  const staffNames = (staffRows ?? []).map((s: { id: string; name: string }) => String(s.name));
+  for (const e of employees) {
+    if (e.staff_member_id || e.hours <= 0 || !e.push_key || !e.push_key.startsWith('id:')) continue;
+    if (sharedNames.includes(e.employee_name)) continue;
+    const role = newHireRole(e.position_name);
+    if (!role) continue;
+    if (staffNames.some((n: string) => namesLookAlike(e.employee_name, n))) continue;
+    const { data: added, error: addErr } = await admin
+      .from('staff_members')
+      .insert({ location_id: locationId, name: e.employee_name, role, bank_linked: false, payout_method: 'eft' })
+      .select('id')
+      .single();
+    if (addErr || !added) {
+      console.warn('[pushHours] adding new hire failed:', e.employee_name, addErr?.message);
+      continue;
+    }
+    e.staff_member_id = added.id;
+    staffNames.push(e.employee_name);
+    newLinks.push({ location_id: locationId, push_key: e.push_key, push_employee_name: e.employee_name, staff_member_id: added.id });
+    await admin.from('mise_alerts').insert({
+      location_id: locationId,
+      kind: 'new_hire',
+      title: `${e.employee_name} added from Push (${role})`,
+      body: `Worked on ${date} and wasn't in Mise yet. Check their name and role in Staff, and send them an invite when ready.`,
+      staff_id: added.id,
+    });
+    console.log('[pushHours] new hire added —', e.employee_name, '|', role, '| location', locationId);
   }
 
   if (newLinks.length) {
