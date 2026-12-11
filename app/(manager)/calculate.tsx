@@ -943,12 +943,13 @@ export default function CalculateScreen() {
         allocMap[a.staff_id] = { server_sales: a.server_sales ?? 0, hours_worked: a.hours_worked ?? 0 };
       }
 
-      // Push hours for this shift's own date: what the nightly sync kept,
-      // or ask Push now if nothing is kept for that date yet.
+      // Push hours for this shift's own date: always ask Push fresh when a
+      // shift is opened (a punch may have been fixed since the nightly sync),
+      // and fall back to the kept copy if Push doesn't answer.
       setPushInfo(null);
       setReportStatus(null);
-      let pushEmployees = await fetchPushHours(shift.date, 'read');
-      if (!pushEmployees) pushEmployees = await fetchPushHours(shift.date, 'refresh');
+      let pushEmployees = await fetchPushHours(shift.date, 'refresh');
+      if (!pushEmployees) pushEmployees = await fetchPushHours(shift.date, 'read');
       const { hoursMap, totalHours } = computePushHoursMap(
         pushEmployees ?? [], shift.date, shift.date, directory.length ? directory : allStaff,
       );
