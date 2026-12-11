@@ -96,7 +96,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: rows, error: linesErr } = await admin
       .from('pos_report_lines')
-      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents')
+      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents, cash_due_cents')
       .eq('report_id', report.id);
     if (linesErr) throw new Error(`lines lookup failed: ${linesErr.message}`);
 
@@ -108,6 +108,9 @@ Deno.serve(async (req: Request) => {
         net_sales_cents: r.net_sales_cents,
         card_tips_cents: r.card_tips_cents,
         cash_tips_cents: r.cash_tips_cents,
+        // Cash the person settled on the night: − the house owes them, + they
+        // owe the house. Null when the report has no cash-due figure.
+        cash_due_cents: r.cash_due_cents ?? null,
       }));
 
     // Bar pots: shared accounts, split in Calculate among that night's bartenders.
@@ -118,6 +121,7 @@ Deno.serve(async (req: Request) => {
         staff_ids: r.bar_staff_ids ?? [],
         net_sales_cents: r.net_sales_cents ?? 0,
         tips_cents: (r.card_tips_cents ?? 0) + (r.cash_tips_cents ?? 0),
+        cash_due_cents: r.cash_due_cents ?? null,
       }));
 
     // The location's bar tip-out to the house pool (% of the bar's own sales).
