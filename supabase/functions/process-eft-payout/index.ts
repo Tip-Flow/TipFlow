@@ -249,6 +249,44 @@ Deno.serve(async (req: Request) => {
       throw new Error('This payout was just claimed by another request. Refresh and check its status.');
     }
 
+    // Repayments the employee accepted come off this payout (up to all of it).
+    // Held now, recorded as repaid only once the payout is recorded.
+    let recoveredCents = 0;
+    let sendCents = netCents;
+    if (target.kind === 'allocation') {
+      const { data: held, error: holdErr } = await admin.rpc('reserve_recovery', { p_allocation_id: target.id });
+      if (holdErr) {
+        await target.release();
+        throw new Error('Could not check for repayments on this payout. Try again.');
+      }
+      recoveredCents = Math.max(0, Math.min(Number(held ?? 0), target.amountCents));
+      if (recoveredCents > 0) {
+        const left = target.amountCents - recoveredCents;
+        if (left === 0) {
+          // The whole payout repays what they owe: nothing is sent.
+          const { data: rec } = await admin.from('tip_allocations')
+            .update({ eft_ref: 'RECOVERED', paid_at: new Date().toISOString() })
+            .eq('id', target.id).is('paid_at', null).like('eft_ref', 'claiming-%')
+            .select('id').maybeSingle();
+          if (!rec) {
+            await admin.rpc('release_recovery', { p_allocation_id: target.id });
+            await target.release();
+            throw new Error('Could not record this repayment. Try again.');
+          }
+          await admin.rpc('apply_recovery', { p_allocation_id: target.id });
+          console.log('[eft] RECOVERED in full —', target.id, '|', recoveredCents);
+          return respond({ success: true, recovered_cents: recoveredCents, net_amount_cents: 0, eft_ref: 'RECOVERED' });
+        }
+        sendCents = left - EFT_FEE_CENTS;
+        if (sendCents <= 0) {
+          await admin.rpc('release_recovery', { p_allocation_id: target.id });
+          await target.release();
+          throw new Error('After the repayment, too little is left to cover the $0.99 fee.');
+        }
+        console.log('[eft] repayment held —', target.id, '|', recoveredCents, '| sending', sendCents);
+      }
+    }
+
     // Zum Rails user (no money moves here, so any failure releases the claim)
     let zumUserId: string = staff.zumrails_user_id ?? '';
     try {
@@ -269,6 +307,7 @@ Deno.serve(async (req: Request) => {
           .eq('id', staff.id).is('zumrails_user_id', null);
       }
     } catch (e) {
+      if (recoveredCents > 0) await admin.rpc('release_recovery', { p_allocation_id: target.id });
       await target.release();
       throw e;
     }
@@ -278,12 +317,13 @@ Deno.serve(async (req: Request) => {
     try {
       transactionId = await createTransaction({
         userId: zumUserId,
-        amountCents: netCents,
+        amountCents: sendCents,
         memo: 'Mise tip payout',
         comment: `Mise payout ${target.id}`,
       });
     } catch (e) {
       if (isDefiniteRejection(e)) {
+        if (recoveredCents > 0) await admin.rpc('release_recovery', { p_allocation_id: target.id });
         await target.release();
         throw e;
       }
@@ -292,18 +332,21 @@ Deno.serve(async (req: Request) => {
     }
 
     // Record it
-    const saved = await withRetry(() => target.finalize(transactionId, netCents));
+    const saved = await withRetry(() => target.finalize(transactionId, sendCents));
     if (!saved) {
       console.error('[eft] PAID BUT NOT RECORDED —', target.kind, target.id, '| zum:', transactionId);
       throw new Error(`Money was sent (Zum Rails ${transactionId}) but could not be recorded. Do not retry; contact support.`);
     }
 
-    console.log('[eft] SUCCESS —', target.kind, target.id, '| zum:', transactionId);
+    if (recoveredCents > 0) await admin.rpc('apply_recovery', { p_allocation_id: target.id });
+
+    console.log('[eft] SUCCESS —', target.kind, target.id, '| zum:', transactionId, '| repaid', recoveredCents);
     return respond({
       success: true,
       zumrails_transaction_id: transactionId,
       eft_ref: `ZR-${transactionId}`,
-      net_amount_cents: netCents,
+      net_amount_cents: sendCents,
+      recovered_cents: recoveredCents,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);

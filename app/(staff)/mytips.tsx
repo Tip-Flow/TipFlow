@@ -16,6 +16,7 @@ import { supabase } from '../../lib/supabase';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { getDailyQuote, Quote } from '../../lib/quotes';
 import { PayoutStatement, type Breakdown, type Statement } from '../../components/PayoutStatement';
+import { StaffCorrections } from '../../components/StaffCorrections';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -90,6 +91,7 @@ export default function MyTipsScreen() {
   const [unpaidCents, setUnpaidCents] = useState(0);
   const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
   const [loading, setLoading] = useState(true);
+  const [corrKey, setCorrKey] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<Tab>('history');
   // "I worked but wasn't included": tells the owner/regional manager.
@@ -152,6 +154,7 @@ export default function MyTipsScreen() {
 
   const loadData = useCallback(async () => {
     setLoadError(null);
+    setCorrKey((k) => k + 1);
     try {
       const { data: { user }, error: authErr } = await supabase.auth.getUser();
       console.log('[MyTips] auth user:', user?.email ?? 'none', '| authErr:', authErr?.message ?? null);
@@ -366,6 +369,9 @@ export default function MyTipsScreen() {
                 </View>
               </View>
             </View>
+
+            {/* Top-ups and repayment requests (the employee accepts or disputes) */}
+            <StaffCorrections refreshKey={corrKey} onChanged={loadData} />
 
             <Pressable onPress={openMissed} style={styles.missedBtn}>
               <Text style={styles.missedBtnText}>🙋 I worked but wasn't included</Text>

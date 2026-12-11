@@ -12,12 +12,13 @@ import {
   View,
   SafeAreaView,
 } from 'react-native';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { supabase } from '../../lib/supabase';
 import { activeLocationColumnMatch } from '@/lib/activeLocation';
 import { useIsDesktop } from '@/hooks/use-is-desktop';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { PayoutStatement, EFT_FEE_CENTS, type Breakdown, type Statement } from '../../components/PayoutStatement';
+import { CorrectionsPanel } from '../../components/CorrectionsPanel';
 
 const BG = '#09100e';
 const CARD = '#162019';
@@ -83,6 +84,7 @@ function confirmAsk(title: string, message: string): Promise<boolean> {
 // What a history line really is: sent, paid in cash, declined, or not sent.
 function historyStatus(item: { paid_at: string | null; approval_status: string | null; eft_ref?: string | null }) {
   if (item.paid_at && item.eft_ref === 'CASH') return { label: 'Paid cash', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
+  if (item.paid_at && item.eft_ref === 'RECOVERED') return { label: 'Repayment', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
   if (item.paid_at) return { label: 'Sent', color: GREEN, bg: 'rgba(34,197,94,0.15)' };
   if (item.approval_status === 'declined') return { label: 'Declined', color: '#ef4444', bg: 'rgba(239,68,68,0.15)' };
   return { label: 'Not sent', color: AMBER, bg: 'rgba(245,158,11,0.15)' };
@@ -223,6 +225,11 @@ function PayButton({ shift, busy, onPay, onResume }: {
 
 export default function PayoutsScreen() {
   const isDesktop = useIsDesktop();
+  const router = useRouter();
+  // Paid shifts that can be corrected, and the location they belong to.
+  const [paidShifts, setPaidShifts] = useState<Array<{ id: string; name: string; date: string }>>([]);
+  const [corrLocationId, setCorrLocationId] = useState<string | null>(null);
+  const [corrRefresh, setCorrRefresh] = useState(0);
   const [pendingShifts, setPendingShifts] = useState<PendingShift[]>([]);
   const [history, setHistory] = useState<HistoryAllocation[]>([]);
   const [payoutRequests, setPayoutRequests] = useState<PayoutRequest[]>([]);
@@ -278,7 +285,7 @@ export default function PayoutsScreen() {
         supabase
           .from('shifts')
           .select(
-            'id, name, date, tip_allocations(id, staff_id, calculated_amount, paid_at, eft_ref, breakdown, approval_status, staff_members(name, payout_method))'
+            'id, name, date, corrects_shift_id, location_id, tip_allocations(id, staff_id, calculated_amount, paid_at, eft_ref, breakdown, approval_status, staff_members(name, payout_method))'
           )
           .eq('status', 'paid')
           .match(activeLocationColumnMatch())
@@ -356,6 +363,10 @@ export default function PayoutsScreen() {
       }));
 
       setPendingShifts(pending);
+      const paidList = (paidRes.data ?? []) as any[];
+      setPaidShifts(paidList.filter((sh) => !sh.corrects_shift_id).map((sh) => ({ id: sh.id, name: sh.name, date: sh.date })));
+      setCorrLocationId(paidList[0]?.location_id ?? pending[0]?.location_id ?? null);
+      setCorrRefresh((n) => n + 1);
       // Newest shift first; within a shift, names A–Z.
       historyRows.sort((x, y) =>
         (y.shift_date ?? '').localeCompare(x.shift_date ?? '') ||
@@ -816,6 +827,31 @@ export default function PayoutsScreen() {
 
         {pendingSection}
         {eftRequestsSection}
+
+        {/* Corrections to paid shifts */}
+        {!loading && corrLocationId && (
+          <View style={styles.historySection}>
+            <CorrectionsPanel locationId={corrLocationId} refreshKey={corrRefresh} />
+            {paidShifts.length > 0 && (
+              <View style={{ gap: 6 }}>
+                <Text style={styles.sectionTitle}>Correct a paid shift</Text>
+                <Text style={{ color: MUTED, fontSize: 13 }}>
+                  Someone missed or paid the wrong amount? Open the shift, fix what was wrong and calculate. Mise works out who is owed or overpaid; nothing moves until the owner or a regional manager approves.
+                </Text>
+                {paidShifts.slice(0, 10).map((sh) => (
+                  <Pressable
+                    key={sh.id}
+                    onPress={() => router.push({ pathname: '/(manager)/calculate', params: { correct: sh.id } })}
+                    style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', borderColor: '#1f3028', borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10 }}>
+                    <Text style={{ color: WHITE, fontWeight: '600' }}>{sh.name} · {formatDate(sh.date)}</Text>
+                    <Text style={{ color: '#4169E1', fontWeight: '700' }}>Correct ›</Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+          </View>
+        )}
+
         {historySection}
 
       </ScrollView>

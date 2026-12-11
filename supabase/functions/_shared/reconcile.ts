@@ -53,7 +53,11 @@ export async function reconcileAllocation(admin: any, id: string): Promise<{
       .eq('id', id).eq('eft_ref', ref)
       .select('id').maybeSingle();
     console.log('[reconcile] allocation', id, '| found in Zum Rails', live.id, live.status, '| recorded:', !!saved);
-    if (saved) await refreshShiftStatus(admin, a.shift_id);
+    if (saved) {
+      // Any repayment held against this payout went out with it.
+      await admin.rpc('apply_recovery', { p_allocation_id: id });
+      await refreshShiftStatus(admin, a.shift_id);
+    }
     return saved ? { outcome: 'recorded', transactionId: live.id } : { outcome: 'not_stuck' };
   }
 
@@ -61,6 +65,8 @@ export async function reconcileAllocation(admin: any, id: string): Promise<{
   const neverArrived = found.trustworthy && claimAgeMs(ref) >= RELEASE_AFTER_MS;
   if (allDead || neverArrived) {
     await admin.from('tip_allocations').update({ eft_ref: null }).eq('id', id).eq('eft_ref', ref);
+    // Nothing went out, so nothing was repaid: free any repayment held for it.
+    await admin.rpc('release_recovery', { p_allocation_id: id });
     console.log('[reconcile] allocation', id, '| released:', allDead ? 'failed in Zum Rails' : 'never reached Zum Rails');
     return { outcome: 'released', detail: allDead ? 'Zum Rails failed it' : 'Zum Rails never received it' };
   }

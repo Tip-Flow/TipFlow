@@ -16,7 +16,7 @@ import {
   View,
   SafeAreaView,
 } from 'react-native';
-import { useFocusEffect, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useWebFocus } from '@/hooks/useWebFocus';
 import { supabase } from '@/lib/supabase';
 import { activeLocationMatch } from '@/lib/activeLocation';
@@ -349,6 +349,11 @@ export default function CalculateScreen() {
   const [linking, setLinking] = useState(false);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const router = useRouter();
+  // Correcting a shift that's already paid (opened from Payouts).
+  const params = useLocalSearchParams<{ correct?: string }>();
+  const [correction, setCorrection] = useState<{ id: string; name: string; date: string } | null>(null);
+  const [correctionReason, setCorrectionReason] = useState('');
+  const correctionLoadingRef = useRef<string | null>(null);
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
   const [onlyWorked, setOnlyWorked] = useState(true);
@@ -509,6 +514,55 @@ export default function CalculateScreen() {
   useEffect(() => {
     if (locationId) fetchActiveShifts(locationId);
   }, [locationId, fetchActiveShifts]);
+
+  // Opened with ?correct=<shift id>: load that paid shift to correct it.
+  useEffect(() => {
+    const id = typeof params.correct === 'string' ? params.correct : '';
+    if (!id || !locationId || loadingStaff) return;
+    if (correction?.id === id || correctionLoadingRef.current === id) return;
+    correctionLoadingRef.current = id;
+    (async () => {
+      const { data: sh, error } = await supabase
+        .from('shifts')
+        .select('id, name, date, status, location_id, corrects_shift_id')
+        .eq('id', id)
+        .maybeSingle();
+      if (error || !sh || sh.location_id !== locationId) {
+        showAlert('Shift not found', 'That shift is not at this location.');
+        correctionLoadingRef.current = null;
+        return;
+      }
+      if (sh.status !== 'paid' || sh.corrects_shift_id) {
+        showAlert('Can\'t correct this shift', sh.corrects_shift_id ? 'This is already a correction. Correct the original shift instead.' : 'Only a fully paid shift can be corrected.');
+        correctionLoadingRef.current = null;
+        return;
+      }
+      setCorrection({ id: sh.id, name: sh.name, date: sh.date });
+      setCorrectionReason('');
+      await handleLoadShift({ id: sh.id, name: sh.name, date: sh.date, staffCount: 0 });
+      correctionLoadingRef.current = null;
+    })();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [params.correct, locationId, loadingStaff]);
+
+  // Leave correction mode and clear the form.
+  function exitCorrection() {
+    setCorrection(null);
+    setCorrectionReason('');
+    setShiftName('');
+    setShiftDate(today());
+    setActiveShiftId(null);
+    setSummary(null);
+    setHousePoolAllocations(null);
+    setBarResult(null);
+    setBarPots([]);
+    setBarHours({});
+    setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
+    setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
+    setReportCheck(null);
+    setReportValues({});
+    router.replace('/(manager)/calculate');
+  }
 
   // Refresh pending shifts whenever the tab regains focus (another device may have added/removed shifts)
   useFocusEffect(
@@ -1381,6 +1435,10 @@ export default function CalculateScreen() {
   // Save & Pay Out: if anything was changed by hand, or someone who worked
   // was switched off, ask why first.
   function handleSavePress() {
+    if (correction) {
+      handleSaveAndPayout(null);
+      return;
+    }
     const flags = computeApprovalFlags();
     const off = computeSwitchedOff();
     if (Object.keys(flags).length === 0 && off.length === 0) {
@@ -1555,6 +1613,53 @@ export default function CalculateScreen() {
       kitchen_cents: barResult.kitchenCents,
       report_tips_cents: supportReportTipsCents,
     };
+
+    // A paid shift being corrected: nothing is saved over it. Mise sends the
+    // corrected payouts to the server, which works out who is owed or overpaid
+    // and holds it all for the owner/regional manager.
+    if (correction) {
+      const reason = correctionReason.trim();
+      if (reason.length < 10) {
+        showAlert('Say what was wrong', 'Add a short reason for this correction (at least a sentence) at the top of the page.');
+        return;
+      }
+      setSaving(true);
+      try {
+        const rows = buildAllocations(correction.id) as Array<{ staff_id: string; calculated_amount: number; breakdown: unknown }>;
+        const people = rows.map((r) => ({
+          staff_id: r.staff_id,
+          corrected_cents: Math.max(0, Math.round(r.calculated_amount)),
+          breakdown: r.breakdown,
+        }));
+        const { data, error } = await supabase.functions.invoke('payout-corrections', {
+          body: { action: 'propose', shift_id: correction.id, reason, people },
+        });
+        if (error) {
+          let msg = 'Could not send the correction.';
+          try {
+            const ctx = await (error as { context?: Response }).context?.json();
+            if (ctx?.error) msg = ctx.error;
+          } catch { /* keep the plain message */ }
+          throw new Error(msg);
+        }
+        const created = (data?.created ?? []) as Array<{ staff_name: string; kind: string; amount_cents: number }>;
+        if (created.length === 0) {
+          showAlert('Nothing to correct', String(data?.message ?? 'Everyone already has the right amount for this shift.'));
+        } else {
+          showAlert(
+            'Correction sent for approval',
+            `${created.map((c) => `${c.staff_name}: ${c.kind === 'topup' ? '+' : '−'}$${centsToDisplay(c.amount_cents)}`).join('\n')}\n\n` +
+            'The owner or a regional manager approves it. Top-ups then show in Payouts to pay; repayments go to the employee to accept or dispute.',
+          );
+        }
+        exitCorrection();
+      } catch (err) {
+        showAlert('Correction not sent', err instanceof Error ? err.message : String(err));
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
 
     setSaving(true);
     try {
@@ -1831,11 +1936,31 @@ export default function CalculateScreen() {
       )}
 
       {/* Loaded shift indicator */}
-      {activeShiftId && (
+      {activeShiftId && !correction && (
         <View style={styles.loadedBanner}>
           <Text style={styles.loadedBannerText}>
             ✓ Editing: {shiftName} — complete the fields below and calculate
           </Text>
+        </View>
+      )}
+      {correction && (
+        <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 14, gap: 8, borderColor: AMBER, borderWidth: 1 }]}>
+          <Text style={styles.cardTitle}>Correcting a paid shift</Text>
+          <Text style={styles.staffRole}>
+            {correction.name} · {formatDate(correction.date)}. Fix what was wrong (hours in Push, the report, who worked), then
+            calculate and send. Mise works out who was underpaid or overpaid. Nothing is paid or taken back until the owner or a
+            regional manager approves, and any repayment also needs the employee to accept it.
+          </Text>
+          <TextInput
+            style={[styles.textInput, { textAlign: 'left', borderColor: BORDER, borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }]}
+            placeholder="What was wrong? e.g. Anna's hours were missing from Push"
+            placeholderTextColor={MUTED}
+            value={correctionReason}
+            onChangeText={setCorrectionReason}
+          />
+          <Pressable onPress={exitCorrection} style={{ alignSelf: 'flex-start', paddingVertical: 4 }}>
+            <Text style={{ color: BLUE, fontWeight: '700' }}>Cancel correction</Text>
+          </Pressable>
         </View>
       )}
 
@@ -2368,7 +2493,7 @@ export default function CalculateScreen() {
         {saving ? (
           <ActivityIndicator color="#09100e" />
         ) : (
-          <Text style={styles.payoutBtnText}>Save & Pay Out</Text>
+          <Text style={styles.payoutBtnText}>{correction ? 'Send correction for approval' : 'Save & Pay Out'}</Text>
         )}
       </Pressable>
     </View>
