@@ -400,6 +400,9 @@ export default function CalculateScreen() {
   // After a night with a confirmed report loads, Mise calculates it straight
   // away so the GM only has to review. autoNote says what (if anything) needs a look.
   const autoCalcRef = useRef(false);
+  // On the report with sales but $0 tips (e.g. a manager who rang in an
+  // order): no tips, so no tip-out. Left switched off; the GM can switch on.
+  const [zeroTipOff, setZeroTipOff] = useState<Array<{ id: string; name: string }>>([]);
   const [autoNote, setAutoNote] = useState<{ ok: boolean; text: string } | null>(null);
   // Finding people: search by name, and show only who worked this shift.
   const [staffSearch, setStaffSearch] = useState('');
@@ -567,7 +570,10 @@ export default function CalculateScreen() {
   useEffect(() => {
     if (loadingShift || !autoCalcRef.current) return;
     autoCalcRef.current = false;
-    setAutoNote({ ok: true, text: 'Mise filled in this night from the end-of-night report and Push and calculated it. Check the results below, then Save & Pay Out.' });
+    const leftOff = zeroTipOff.length
+      ? ` Left off with $0 tips (no tip-out): ${zeroTipOff.map((z) => z.name).join(', ')}. Switch them on below if they should be included.`
+      : '';
+    setAutoNote({ ok: true, text: `Mise filled in this night from the end-of-night report and Push and calculated it. Check the results below, then Save & Pay Out.${leftOff}` });
     handleCalculate(true);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadingShift, servers, supportStaff, barPots, barHours, reportCheck]);
@@ -1150,6 +1156,7 @@ export default function CalculateScreen() {
       const filledIds = new Set<string>();
       const salesFilledIds = new Set<string>();
 
+      const zeroTips = new Map<string, string>();
       setServers((prev) =>
         prev.map((s) => {
           const hrs = hoursMap[s.id];
@@ -1170,7 +1177,14 @@ export default function CalculateScreen() {
           }
           return {
             ...s,
-            included: crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow),
+            included: (() => {
+              // $0 tips on the report and none typed in before: no tip-out, left off.
+              if (reportRow && reportRow.tipsCents <= 0 && !((allocMap[s.id]?.tips_cents ?? 0) > 0)) {
+                zeroTips.set(s.id, s.name);
+                return false;
+              }
+              return crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow);
+            })(),
             sales,
             tipsEarned: reportRow
               ? centsToDisplay(reportRow.tipsCents)
@@ -1180,6 +1194,7 @@ export default function CalculateScreen() {
         }),
       );
 
+      setZeroTipOff([...zeroTips].map(([id, name]) => ({ id, name })));
       setSupportStaff((prev) =>
         prev.map((s) => {
           const hrs = hoursMap[s.id];
@@ -1546,8 +1561,9 @@ export default function CalculateScreen() {
   // Anyone Push or the report says worked who has been switched off.
   function computeSwitchedOff(): Array<{ id: string; name: string; why: string }> {
     const out: Array<{ id: string; name: string; why: string }> = [];
+    const zeroTipIds = new Set(zeroTipOff.map((z) => z.id));
     for (const p of [...servers, ...supportStaff]) {
-      if (p.included) continue;
+      if (p.included || zeroTipIds.has(p.id)) continue;
       const hrs = pushHours[p.id];
       const rv = reportValues[p.id];
       if (hrs !== undefined && hrs > 0) out.push({ id: p.id, name: p.name, why: `Push has ${hrs}h for them` });
