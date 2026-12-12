@@ -1156,7 +1156,12 @@ export default function CalculateScreen() {
       const filledIds = new Set<string>();
       const salesFilledIds = new Set<string>();
 
+      // Worked out here, not inside the state update below (that runs later).
       const zeroTips = new Map<string, string>();
+      for (const sv of servers) {
+        const rr = reportMap[sv.id];
+        if (rr && rr.tipsCents <= 0 && !((allocMap[sv.id]?.tips_cents ?? 0) > 0)) zeroTips.set(sv.id, sv.name);
+      }
       setServers((prev) =>
         prev.map((s) => {
           const hrs = hoursMap[s.id];
@@ -1179,10 +1184,7 @@ export default function CalculateScreen() {
             ...s,
             included: (() => {
               // $0 tips on the report and none typed in before: no tip-out, left off.
-              if (reportRow && reportRow.tipsCents <= 0 && !((allocMap[s.id]?.tips_cents ?? 0) > 0)) {
-                zeroTips.set(s.id, s.name);
-                return false;
-              }
+              if (reportRow && reportRow.tipsCents <= 0 && !((allocMap[s.id]?.tips_cents ?? 0) > 0)) return false;
               return crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow);
             })(),
             sales,
