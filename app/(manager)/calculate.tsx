@@ -126,6 +126,8 @@ interface BarPot {
   tipsCents: number;
   /** Cash settled on the night (Squirrel "cash due"): − the house owes the bar, + the bar owes the house. */
   cashDueCents: number | null;
+  /** Part of the bar's sales paid with comps/promos: no tip-out on it. */
+  compsCents: number;
 }
 
 /** One person's figures from the confirmed end-of-night report. */
@@ -134,6 +136,8 @@ interface ReportValue {
   tipsCents: number;
   /** Squirrel "cash due" for the night: − the house owes them, + they owe the house; null if not on the report. */
   cashDueCents: number | null;
+  /** Part of their sales paid with comps/promos (the location's list): no tip-out on it. */
+  compsCents: number;
 }
 
 /**
@@ -347,6 +351,8 @@ export default function CalculateScreen() {
   const [reportCheck, setReportCheck] = useState<ReportCheck | null>(null);
   // The confirmed report's figures per person, to spot anything typed over.
   const [reportValues, setReportValues] = useState<Record<string, ReportValue>>({});
+  // Part of a server's sales paid with comps/promos: nobody tips out on it.
+  const serverComps = (staffId: string): number => reportValues[staffId]?.compsCents ?? 0;
   // Cash a server already took home on the night (from the report's cash due).
   const serverCashKept = (staffId: string): number => {
     const rv = reportValues[staffId];
@@ -901,25 +907,28 @@ export default function CalculateScreen() {
         card_tips_cents: number;
         cash_tips_cents: number;
         cash_due_cents?: number | null;
+        comps_cents?: number | null;
       }>;
       for (const l of lines) {
         // A person can have more than one account on a report: add them up.
-        const prev = reportMap[l.staff_member_id] ?? { salesCents: 0, tipsCents: 0, cashDueCents: null };
+        const prev = reportMap[l.staff_member_id] ?? { salesCents: 0, tipsCents: 0, cashDueCents: null, compsCents: 0 };
         const due = typeof l.cash_due_cents === 'number' ? l.cash_due_cents : null;
         reportMap[l.staff_member_id] = {
           salesCents: prev.salesCents + (l.net_sales_cents ?? 0),
           tipsCents: prev.tipsCents + (l.card_tips_cents ?? 0) + (l.cash_tips_cents ?? 0),
           cashDueCents: due === null ? prev.cashDueCents : (prev.cashDueCents ?? 0) + due,
+          compsCents: prev.compsCents + Math.max(0, Number(l.comps_cents ?? 0) || 0),
         };
       }
       pots = ((rep?.bar_pots ?? []) as Array<{
-        name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number; cash_due_cents?: number | null;
+        name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number; cash_due_cents?: number | null; comps_cents?: number | null;
       }>).map((p) => ({
         name: p.name,
         staffIds: p.staff_ids ?? [],
         salesCents: p.net_sales_cents ?? 0,
         tipsCents: p.tips_cents ?? 0,
         cashDueCents: typeof p.cash_due_cents === 'number' ? p.cash_due_cents : null,
+        compsCents: Math.max(0, Number(p.comps_cents ?? 0) || 0),
       }));
       return { reportMap, pots, ok: true };
     } catch (repErr) {
@@ -1365,12 +1374,18 @@ export default function CalculateScreen() {
       const serverInputs = activeServers.map((s) => ({
         id: s.id,
         name: s.name,
-        sales: dollarsToCents(s.sales),
+        // Tip-outs are on sales less comps/promos.
+        sales: Math.max(0, dollarsToCents(s.sales) - serverComps(s.id)),
         tipsEarned: dollarsToCents(s.tipsEarned),
         hoursWorked: parseFloat(s.hoursWorked),
       }));
 
-      const newSummary = calculateShiftSummary(serverInputs, serverTipOutRules(tipRules));
+      const tippedSummary = calculateShiftSummary(serverInputs, serverTipOutRules(tipRules));
+      // Everything else (statements, checks, what's saved) uses their full sales.
+      const newSummary = {
+        ...tippedSummary,
+        perServerBreakdown: tippedSummary.perServerBreakdown.map((s) => ({ ...s, sales: s.sales + serverComps(s.id) })),
+      };
       const splitOf = (receiver: TipReceiver) =>
         tipRules.find((r) => r.receiver === receiver)?.split ?? 'hours';
       const split = (receiver: TipReceiver, cents: number, people: CrewMember[]) =>
@@ -1383,7 +1398,7 @@ export default function CalculateScreen() {
       const pots = calculateBarPots(
         barPots.map((p) => ({
           name: p.name,
-          salesCents: p.salesCents,
+          salesCents: Math.max(0, p.salesCents - (p.compsCents ?? 0)),
           tipsCents: p.tipsCents,
           crew: crew.filter((c) => p.staffIds.includes(c.staffId)),
         })),
@@ -1615,12 +1630,16 @@ export default function CalculateScreen() {
         const p = get(s.id, s.hoursWorked, 'server');
         p.server = s;
         p.lines.push({ label: 'Tips earned', cents: s.tipsEarned });
+        const comps = serverComps(s.id);
+        const salesNote = comps > 0
+          ? `${money(s.sales - comps)} sales, after ${money(comps)} in comps/promos`
+          : `${money(s.sales)} sales`;
         for (const t of s.directTipOuts) {
           const to = t.role === 'bartender' ? 'the bar' : t.role === 'kitchen' ? 'the kitchen' : t.role;
-          p.lines.push({ label: `Tip-out to ${to} (${t.percentage}% of ${money(s.sales)} sales)`, cents: -t.amount });
+          p.lines.push({ label: `Tip-out to ${to} (${t.percentage}% of ${salesNote})`, cents: -t.amount });
         }
         if (s.housePoolContribution > 0) {
-          p.lines.push({ label: `Tip-out to the house pool (${housePct}% of ${money(s.sales)} sales)`, cents: -s.housePoolContribution });
+          p.lines.push({ label: `Tip-out to the house pool (${housePct}% of ${salesNote})`, cents: -s.housePoolContribution });
         }
         const kept = serverCashKept(s.id);
         if (kept > 0) {
@@ -2463,7 +2482,7 @@ export default function CalculateScreen() {
             </Text>
           </View>
           <Text style={styles.resultMeta}>
-            ${centsToDisplay(s.sales)} sales · ${centsToDisplay(s.tipsEarned)} earned
+            ${centsToDisplay(s.sales)} sales{serverComps(s.id) > 0 ? ` (${'$' + centsToDisplay(serverComps(s.id))} comps, no tip-out)` : ''} · ${centsToDisplay(s.tipsEarned)} earned
           </Text>
           {s.directTipOuts.map((t) => (
             <View key={t.role} style={styles.tipOutRow}>

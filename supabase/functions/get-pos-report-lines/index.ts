@@ -96,9 +96,27 @@ Deno.serve(async (req: Request) => {
 
     const { data: rows, error: linesErr } = await admin
       .from('pos_report_lines')
-      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents, cash_due_cents')
+      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents, cash_due_cents, comps_cents, tenders')
       .eq('report_id', report.id);
     if (linesErr) throw new Error(`lines lookup failed: ${linesErr.message}`);
+
+    // Comps and promos nobody tips out on: the location's own list, matched on
+    // the start of each name (the cashout cuts long names short). Without a
+    // list, the comps Mise read from the report (PROMO / MEAL / QSA) are used.
+    const { data: compLoc } = await admin.from('locations').select('comp_tenders').eq('id', locationId).maybeSingle();
+    const norm = (t: string) => String(t ?? '').toUpperCase().replace(/[^A-Z0-9%]+/g, ' ').trim();
+    const compNames = ((compLoc?.comp_tenders ?? []) as string[]).map(norm).filter((n) => n.length > 0);
+    const isComp = (label: string) => {
+      const l = norm(label);
+      if (l.length < 3) return false;
+      return compNames.some((n) => n === l || n.startsWith(l) || l.startsWith(n));
+    };
+    // deno-lint-ignore no-explicit-any
+    const compsOf = (r: any): number => {
+      if (compNames.length === 0) return Number(r.comps_cents ?? 0);
+      const t = (r.tenders ?? {}) as Record<string, number>;
+      return Object.entries(t).reduce((sum, [label, cents]) => sum + (isComp(label) ? Number(cents) || 0 : 0), 0);
+    };
 
     // People: accounts matched to one staff member.
     const lines = (rows ?? [])
@@ -111,6 +129,8 @@ Deno.serve(async (req: Request) => {
         // Cash the person settled on the night: − the house owes them, + they
         // owe the house. Null when the report has no cash-due figure.
         cash_due_cents: r.cash_due_cents ?? null,
+        // Part of their sales paid with comps/promos: no tip-out on it.
+        comps_cents: compsOf(r),
       }));
 
     // Bar pots: shared accounts, split in Calculate among that night's bartenders.
@@ -122,6 +142,7 @@ Deno.serve(async (req: Request) => {
         net_sales_cents: r.net_sales_cents ?? 0,
         tips_cents: (r.card_tips_cents ?? 0) + (r.cash_tips_cents ?? 0),
         cash_due_cents: r.cash_due_cents ?? null,
+        comps_cents: compsOf(r),
       }));
 
     // The location's bar tip-out to the house pool (% of the bar's own sales).
