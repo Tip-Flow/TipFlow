@@ -172,6 +172,36 @@ export async function getEmployeeLabour(
   }));
 }
 
+export interface ScheduledShift {
+  employeeId: string;
+  start: string;   // 'YYYY-MM-DD HH:MM:SS'
+  end: string;
+  breakMinutes: number;
+  published: boolean;
+}
+
+// Push's published schedule for a date range. Used only for salaried staff,
+// whose labour report shows an even daily split of their salary (e.g. 5.71h
+// every day) instead of the hours they worked.
+export async function getScheduledShifts(companyId: number, startDate: string, endDate: string): Promise<ScheduledShift[]> {
+  const url = `${BASE_URL}/shifts?company=${companyId}&start=${startDate}&end=${endDate}`;
+  const res = await timedFetch(url, { headers: { ...getAuthHeader(), 'Accept': 'application/json' } });
+  const rawText = await res.text();
+  if (!res.ok) throw new Error(`Push Operations getScheduledShifts failed (${res.status}): ${rawText.slice(0, 300)}`);
+  const result = JSON.parse(rawText);
+  const rows: Record<string, unknown>[] = Array.isArray(result) ? result : (result.data ?? result.results ?? []);
+  return rows.map((r) => {
+    const d = (r.date ?? {}) as Record<string, unknown>;
+    return {
+      employeeId: String(r.employeeId ?? r.employee_id ?? ''),
+      start: String(d.start ?? ''),
+      end: String(d.end ?? ''),
+      breakMinutes: Number(r.breakMinutes ?? 0) || 0,
+      published: r.published !== false,
+    };
+  });
+}
+
 export async function getLabourActuals(
   companyId: number,
   startDate: string,

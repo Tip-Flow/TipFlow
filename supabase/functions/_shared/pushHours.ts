@@ -1,6 +1,6 @@
 // Pull one night's hours from Push for a location, match them to Mise staff,
 // and keep them (push_hours, plus the older single-day cache on locations).
-import { getEmployeeLabour } from './push.ts';
+import { getEmployeeLabour, getScheduledShifts } from './push.ts';
 import { namesLookAlike } from './names.ts';
 
 // Push positions Mise can turn into a role on its own. Anything else (managers,
@@ -26,6 +26,35 @@ export interface PushHoursEntry {
   position_name: string;
   // 'id:<Push employee id>' or 'name:<normalised name>' — how links are remembered.
   push_key?: string;
+  // Each block of hours as Push sent it (position, labour type), so a person
+  // who worked several positions in a night can be paid by position.
+  parts?: Array<{ hours: number; position: string; labour_type: string; cost_center: string; counted: boolean }>;
+  // 'schedule' when the hours are a salaried person's scheduled shift (see below).
+  hours_source?: 'punches' | 'schedule';
+}
+
+// Salaried staff come through Push's labour report as one 'reg' line of their
+// weekly hours split evenly over 7 days (40h -> 5.71h), every day, worked or
+// not. Spot that pattern so their scheduled shift can be used instead.
+const SALARY_SPLITS = (() => {
+  const out: number[] = [];
+  for (let weekly = 30; weekly <= 60; weekly += 0.5) out.push(Math.round((weekly / 7) * 100) / 100);
+  return out;
+})();
+function looksSalaried(parts: Array<{ hours: number; labour_type: string }>): boolean {
+  const worked = parts.filter((p) => p.hours > 0);
+  if (worked.length !== 1) return false;
+  const only = worked[0];
+  if (String(only.labour_type).toLowerCase() !== 'reg') return false;
+  if (parts.some((p) => String(p.labour_type).toLowerCase() === 'ot')) return false;
+  if (parts.some((p) => String(p.labour_type).toLowerCase() === 'vac')) return false; // hourly staff get a vac line
+  return SALARY_SPLITS.some((h) => Math.abs(h - only.hours) < 0.006);
+}
+function shiftHours(s: { start: string; end: string; breakMinutes: number }): number {
+  const a = Date.parse(s.start.replace(' ', 'T') + 'Z');
+  const b = Date.parse(s.end.replace(' ', 'T') + 'Z');
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b <= a) return 0;
+  return Math.max(0, Math.round(((b - a) / 3600000 - s.breakMinutes / 60) * 100) / 100);
 }
 
 export interface PushHoursResult {
@@ -94,16 +123,53 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
   const rawRows = await getEmployeeLabour(pushCompanyId, date, date);
 
   // One entry per Push employee (by id when Push sends one), hours added up.
+  type Part = { hours: number; position: string; labour_type: string; cost_center: string; counted: boolean };
+  const salariedFromSchedule = new Set<string>();
+  const partsPerEmployee = new Map<string, Part[]>();
   const hoursPerEmployee = new Map<string, { name: string; hours: number; positionName: string }>();
   for (const row of rawRows) {
-    if (NON_WORKED_TYPES.has(String(row.labourType).toLowerCase())) continue;
     const key = pushKeyFor(row.employeeId, row.employeeName);
+    const counted = !NON_WORKED_TYPES.has(String(row.labourType).toLowerCase());
+    const parts = partsPerEmployee.get(key) ?? [];
+    parts.push({
+      hours: Math.round(row.hours * 100) / 100,
+      position: row.positionName,
+      labour_type: row.labourType,
+      cost_center: row.costCenterName,
+      counted,
+    });
+    partsPerEmployee.set(key, parts);
+    if (!counted) continue;
     const existing = hoursPerEmployee.get(key) ?? { name: row.employeeName, hours: 0, positionName: row.positionName };
     hoursPerEmployee.set(key, {
       name: existing.name || row.employeeName,
       hours: Math.round((existing.hours + row.hours) * 100) / 100,
       positionName: existing.positionName || row.positionName,
     });
+  }
+
+  // Salaried people: use their scheduled shift for this date (0 if they
+  // weren't scheduled: the even salary split isn't hours worked).
+  const salariedKeys = [...partsPerEmployee].filter(([key, parts]) => key.startsWith('id:') && looksSalaried(parts)).map(([key]) => key);
+  if (salariedKeys.length) {
+    let shifts: Awaited<ReturnType<typeof getScheduledShifts>> = [];
+    let scheduleOk = false;
+    try {
+      shifts = (await getScheduledShifts(pushCompanyId, date, date)).filter((s) => s.published && s.start.startsWith(date));
+      scheduleOk = true;
+    } catch (e) {
+      console.warn('[pushHours] schedule lookup failed; salaried hours left as Push sent them:', e instanceof Error ? e.message : String(e));
+    }
+    if (scheduleOk) {
+      for (const key of salariedKeys) {
+        const id = key.slice(3);
+        const mine = shifts.filter((s) => s.employeeId === id);
+        const scheduled = Math.round(mine.reduce((t, s) => t + shiftHours(s), 0) * 100) / 100;
+        const cur = hoursPerEmployee.get(key);
+        if (cur) hoursPerEmployee.set(key, { ...cur, hours: scheduled });
+        salariedFromSchedule.add(key);
+      }
+    }
   }
 
   const employees: PushHoursEntry[] = [];
@@ -123,7 +189,11 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
         }
       }
     }
-    employees.push({ employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey });
+    employees.push({
+      employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey,
+      parts: partsPerEmployee.get(pushKey) ?? [],
+      hours_source: salariedFromSchedule.has(pushKey) ? 'schedule' : 'punches',
+    });
   }
 
   // 3. New hires: someone who worked but isn't in Mise yet is added (no email,
