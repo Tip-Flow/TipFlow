@@ -1326,9 +1326,14 @@ export default function CalculateScreen() {
             // A report line with sales but no tips (e.g. a bartender who rang in
             // one item) doesn't switch them on by itself.
             // A manager's own tips are paid through the server list (with tip-outs).
+            // A bartender who isn't on a bar tonight, has no Push hours and no
+            // hours saved before (e.g. swapped off the bar) didn't work: off.
             included: MANAGER_ROLES.has(s.role)
               ? (!!allocMap[s.id] && (allocMap[s.id].server_sales ?? 0) === 0) || (hrs !== undefined && hrs > 0)
-              : !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
+              : s.role === 'bartender' && !crewIds.has(s.id) && !(hrs !== undefined && hrs > 0)
+                && !((allocMap[s.id]?.hours_worked ?? 0) > 0) && !(reportRow && reportRow.tipsCents > 0)
+                ? false
+                : !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
             hoursWorked: hrs !== undefined ? String(hrs) : savedHours(s.id),
             reportTipsCents: reportRow && !MANAGER_ROLES.has(s.role) ? reportRow.tipsCents : 0,
           };
