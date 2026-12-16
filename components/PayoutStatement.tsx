@@ -14,6 +14,8 @@ export const EFT_FEE_CENTS = 99;
 export type StatementLine = { label: string; cents: number };
 export type Breakdown = {
   role?: string;
+  /** Kept more cash on the night than they were owed: what they owe the house. */
+  owes_cents?: number;
   hours?: number;
   sales_cents?: number | null;
   lines?: StatementLine[];

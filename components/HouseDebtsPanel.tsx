@@ -116,8 +116,8 @@ const s = StyleSheet.create({
   name: { fontSize: 16, fontWeight: '800', color: WHITE },
   amount: { fontSize: 16, fontWeight: '800' },
   dim: { opacity: 0.5 },
-  secondary: { flex: 1, borderColor: BLUE, borderWidth: 1, borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
-  secondaryText: { color: BLUE, fontWeight: '700' },
-  primary: { flex: 1, backgroundColor: BLUE, borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
-  primaryText: { color: '#ffffff', fontWeight: '800' },
+  secondary: { flex: 1, borderColor: BLUE, borderWidth: 1, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' },
+  secondaryText: { color: BLUE, fontWeight: '700', textAlign: 'center' },
+  primary: { flex: 1, backgroundColor: BLUE, borderRadius: 10, paddingVertical: 10, paddingHorizontal: 8, alignItems: 'center', justifyContent: 'center', alignSelf: 'stretch' },
+  primaryText: { color: '#ffffff', fontWeight: '800', textAlign: 'center' },
 });

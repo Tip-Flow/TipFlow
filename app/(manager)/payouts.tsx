@@ -68,6 +68,9 @@ function statusTag(c: StaffChip): string {
   if (c.paid) return c.eft_ref === 'CASH' ? ' ✓ cash handed over' : ' ✓ sent';
   if (c.approval === 'pending') return ' ⏳ waiting for approval';
   if (c.approval === 'declined') return ' ✕ declined';
+  if (c.calculated_amount <= 0 && (c.breakdown?.owes_cents ?? 0) > 0) {
+    return ` · owes ${formatCents(c.breakdown?.owes_cents ?? 0)} · nothing sent`;
+  }
   if (isCash(c.payout_method)) return c.calculated_amount > 0 ? ' 💵 cash to hand over' : '';
   if (!c.bank_linked && c.calculated_amount > EFT_FEE_CENTS) return ' 🏦 bank not linked yet';
   if (c.approval === 'approved') return ' ✓ approved';
@@ -1126,6 +1129,8 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
   chip: {
+    maxWidth: '100%',
+    flexWrap: 'wrap',
     backgroundColor: BLUE_DIM,
     borderRadius: 12,
     paddingHorizontal: 12,
@@ -1143,6 +1148,7 @@ const styles = StyleSheet.create({
     color: WHITE,
   },
   chipAmount: {
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: '700',
     color: BLUE,
