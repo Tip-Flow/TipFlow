@@ -808,6 +808,11 @@ export default function CalculateScreen() {
       }
     }
     setBarPots((prev) => prev.map((p) => (p.name === potName ? { ...p, staffIds: ids } : p)));
+    // Whoever came off the bar didn't work tonight: switch them off, or they'd
+    // drop into Support Staff still counted as a bartender with no hours.
+    if (!barPots.some((p) => p.name !== potName && p.staffIds.includes(removeId))) {
+      setSupportStaff((prev) => prev.map((x) => (x.id === removeId ? { ...x, included: false } : x)));
+    }
     if (addId) {
       const h = pushHours[addId];
       setBarHours((prev) => ({ ...prev, [addId]: h !== undefined ? String(h) : '' }));
