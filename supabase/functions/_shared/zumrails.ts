@@ -36,6 +36,11 @@ function zrError(label: string, status: number, rawText: string): Error {
       .filter((m) => typeof m === 'string' && m.trim()).join(' — ');
     detail = msg.slice(0, 240);
   } catch { /* not JSON, leave detail empty */ }
+  // Sandbox only: if no reason was found, show the start of Zum Rails' reply
+  // so a failed test can be diagnosed. Never in production.
+  if (!detail && Deno.env.get('ZUMRAILS_ENV') === 'sandbox') {
+    detail = `reply: ${rawText.replace(/\s+/g, ' ').slice(0, 200) || '(empty)'}`;
+  }
   return new Error(`Zum Rails ${label} failed (${status})${detail ? `: ${detail}` : ''}`);
 }
 
