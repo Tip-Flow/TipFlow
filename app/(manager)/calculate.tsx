@@ -353,6 +353,7 @@ export default function CalculateScreen() {
 
   function triggerSuccessBanner() {
     setShowBanner(true);
+    setAutoNote(null); // the night is saved; its "check the results" note no longer applies
     successOpacity.setValue(1);
     Animated.sequence([
       Animated.delay(2500),
