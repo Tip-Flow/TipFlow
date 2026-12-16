@@ -92,7 +92,7 @@ Deno.serve(async (req: Request) => {
     });
 
   try {
-    let body: { action?: unknown; report_id?: unknown; location_id?: unknown; pos_employee_key?: unknown; staff_member_id?: unknown; staff_member_ids?: unknown };
+    let body: { action?: unknown; report_id?: unknown; location_id?: unknown; pos_employee_key?: unknown; staff_member_id?: unknown; staff_member_ids?: unknown; from_calculate?: unknown };
     try {
       body = await req.json();
     } catch {
@@ -215,7 +215,11 @@ Deno.serve(async (req: Request) => {
 
     // ── bar_staff: everyone who worked a bar account (AM BAR, PM BAR) tonight ──
     if (action === 'bar_staff') {
-      if (report.status === 'confirmed') throw new HttpError(409, 'Reopen this report before changing bartenders');
+      // Calculate may fix a confirmed night's bar crew (e.g. swap in who Push
+      // says worked). Daily Report still has to reopen the report first.
+      if (report.status === 'confirmed' && body.from_calculate !== true) {
+        throw new HttpError(409, 'Reopen this report before changing bartenders');
+      }
       const key = typeof body.pos_employee_key === 'string' ? body.pos_employee_key : '';
       if (!key) throw new HttpError(400, 'pos_employee_key is required');
       const rawIds = Array.isArray(body.staff_member_ids) ? body.staff_member_ids : null;

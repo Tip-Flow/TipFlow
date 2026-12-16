@@ -181,6 +181,32 @@ export default function ReportsScreen() {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [recent, setRecent] = useState<RecentReport[]>([]);
+  // Push hours for the night under review (staff id -> hours), so the bar
+  // list shows who actually worked. null = not loaded (or Push has nothing yet).
+  const [pushHours, setPushHours] = useState<Record<string, number> | null>(null);
+  const reviewDate = review?.report.business_date ?? '';
+  useEffect(() => {
+    setPushHours(null);
+    if (!locationId || !reviewDate) return;
+    let cancelled = false;
+    (async () => {
+      for (const mode of ['read', 'refresh'] as const) {
+        try {
+          const { data, error: fnErr } = await supabase.functions.invoke('sync-push-labour', {
+            body: { location_id: locationId, date: reviewDate, mode },
+          });
+          if (fnErr || !data?.stored) continue;
+          const map: Record<string, number> = {};
+          for (const e of (data.employees ?? []) as Array<{ staff_member_id: string | null; hours: number }>) {
+            if (e.staff_member_id && e.hours > 0) map[e.staff_member_id] = e.hours;
+          }
+          if (!cancelled) setPushHours(map);
+          return;
+        } catch { /* Push hours are a help here, not required */ }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [locationId, reviewDate]);
 
   const loadRecent = useCallback(async () => {
     if (!locationId) return;
@@ -340,6 +366,14 @@ export default function ReportsScreen() {
       notes.push(`Not matched (no sales or tips): ${emptyUnmatched.map((l) => l.pos_employee_name).join(', ')}.`);
     }
     if (!notes.length) notes.push('Every account with sales or tips is matched.');
+    if (pushHours) {
+      const notInPush = review.lines
+        .filter((l) => l.account_kind === 'bar')
+        .flatMap((l) => (l.bar_staff_ids ?? []).filter((id) => !pushHours[id]).map((id) => `${staffNames.get(id) ?? 'Unknown'} (${l.pos_employee_name})`));
+      if (notInPush.length) {
+        notes.push(`⚠ Push has no punch or shift this night for: ${notInPush.join(', ')}. Check they worked the bar.`);
+      }
+    }
 
     confirmPopup(
       `Confirm report for ${review.report.business_date}?`,
@@ -553,9 +587,13 @@ export default function ReportsScreen() {
                 .sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
                 .filter((st) => !(kind === 'bar' && barIds.includes(st.id)))
                 .filter((st) => !q || st.name.toLowerCase().includes(q))
-                // For a bar, bartenders come first.
+                // For a bar, bartenders come first, and of those, whoever Push
+                // has hours for that night.
                 .sort((a, b) => kind === 'bar'
                   ? Number(/bar/i.test(b.role ?? '')) - Number(/bar/i.test(a.role ?? ''))
+                  : 0)
+                .sort((a, b) => kind === 'bar' && pushHours
+                  ? Number(!!pushHours[b.id]) - Number(!!pushHours[a.id])
                   : 0)
                 .slice(0, kind === 'bar' ? 15 : 8);
               return (
@@ -590,7 +628,9 @@ export default function ReportsScreen() {
                               onPress={() => setBarStaff(l.pos_employee_key, barIds.filter((x) => x !== id))}
                             >
                               <Text style={s.barChipText}>
-                                {staffById.get(id)?.name ?? 'Unknown'}{isConfirmed ? '' : '  ×'}
+                                {staffById.get(id)?.name ?? 'Unknown'}
+                                {pushHours ? (pushHours[id] ? ` · ${pushHours[id]}h` : ' · ⚠ not in Push') : ''}
+                                {isConfirmed ? '' : '  ×'}
                               </Text>
                             </Pressable>
                           ))}
@@ -633,7 +673,10 @@ export default function ReportsScreen() {
                             : chooseStaff(l.pos_employee_key, st.id)}
                         >
                           <Text style={s.optionText}>{st.name}</Text>
-                          <Text style={s.kind}>{st.role}</Text>
+                          <Text style={s.kind}>
+                            {st.role}
+                            {kind === 'bar' && pushHours ? (pushHours[st.id] ? ` · ${pushHours[st.id]}h in Push` : ' · not in Push') : ''}
+                          </Text>
                         </Pressable>
                       ))}
                       {options.length === 0 && <Text style={s.kind}>No staff match that search.</Text>}

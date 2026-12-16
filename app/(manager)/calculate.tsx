@@ -141,6 +141,8 @@ interface ReportCheck {
 // everyone the GM said worked it.
 interface BarPot {
   name: string;
+  /** The account's key on the report (to change who worked it). */
+  key?: string;
   staffIds: string[];
   salesCents: number;
   tipsCents: number;
@@ -399,6 +401,12 @@ export default function CalculateScreen() {
   const [tipRules, setTipRules] = useState<TipRule[]>(DEFAULT_TIP_RULES);
   const [rulesInfo, setRulesInfo] = useState('Default rules (not set yet)');
   const [barHours, setBarHours] = useState<Record<string, string>>({});
+  // Bar crew changed here (staff id -> what changed), held for approval.
+  const [barEdits, setBarEdits] = useState<Record<string, string>>({});
+  // Which bartender's "Swap" list is open, and the loaded night's report id.
+  const [swapFor, setSwapFor] = useState<{ pot: string; id: string } | null>(null);
+  const [barBusy, setBarBusy] = useState(false);
+  const [nightReportId, setNightReportId] = useState<string | null>(null);
   const [barResult, setBarResult] = useState<BarResult | null>(null);
 
   // Push labour hours cache: staff_member_id → hours (pre-filled from Push sync)
@@ -658,7 +666,7 @@ export default function CalculateScreen() {
     setSummary(null);
     setHousePoolAllocations(null);
     setBarResult(null);
-    setBarPots([]);
+    setBarPots([]); setBarEdits({}); setSwapFor(null);
     setBarHours({});
     setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
     setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
@@ -748,6 +756,67 @@ export default function CalculateScreen() {
       }
     }
     return [...crew.values()];
+  }
+
+  // ── Push's record of this night, for the "needs a look" flags ──────────────
+  const pushLoadedForNight = !!pushCache && pushCacheDate === shiftDate;
+  const inPushTonight = (id: string) =>
+    pushLoadedForNight && (pushCache ?? []).some((e) => e.staff_member_id === id && e.hours > 0);
+  // On a bar, but Push has no punch and no shift for them this night.
+  const barNotInPush = pushLoadedForNight ? [...barCrewIds].filter((id) => !inPushTonight(id)) : [];
+  // A manager who also took tables: Push has one block of hours for both jobs.
+  const doubleDuty = servers.filter((s) => {
+    const rv = reportValues[s.id];
+    return s.included && s.role === FOH_MANAGER && !!rv && (rv.salesCents > 0 || rv.tipsCents > 0) && (pushHours[s.id] ?? 0) > 0;
+  });
+  const nameOf = (id: string) => directory.find((d) => d.id === id)?.name ?? 'Unknown';
+  // People Push has hours for tonight who could have worked the bar instead.
+  const swapOptions = swapFor && pushLoadedForNight
+    ? (pushCache ?? [])
+      .filter((e) => !!e.staff_member_id && e.hours > 0 && !barCrewIds.has(e.staff_member_id)
+        && !servers.some((s) => s.id === e.staff_member_id && s.included && (reportValues[s.id]?.tipsCents ?? 0) > 0))
+      .map((e) => {
+        const d = directory.find((x) => x.id === e.staff_member_id);
+        return { id: e.staff_member_id as string, name: d?.name ?? e.employee_name ?? 'Unknown', role: d?.role ?? '', hours: e.hours };
+      })
+      .sort((a, b) => Number(b.role === 'bartender') - Number(a.role === 'bartender') || a.name.localeCompare(b.name))
+    : [];
+
+  // Swap or remove someone on a bar. Saved to the night's report too, so the
+  // change sticks when the night is loaded again.
+  async function changeBarCrew(potName: string, removeId: string, addId: string | null) {
+    const pot = barPots.find((p) => p.name === potName);
+    if (!pot) return;
+    const ids = pot.staffIds.filter((x) => x !== removeId).concat(addId && !pot.staffIds.includes(addId) ? [addId] : []);
+    if (ids.length === 0) {
+      showAlert('A bar needs someone', `Swap ${nameOf(removeId)} for whoever worked ${potName}, or type their hours.`);
+      return;
+    }
+    if (nightReportId && pot.key) {
+      setBarBusy(true);
+      try {
+        const { error } = await supabase.functions.invoke('review-pos-report', {
+          body: { action: 'bar_staff', report_id: nightReportId, pos_employee_key: pot.key, staff_member_ids: ids, from_calculate: true },
+        });
+        if (error) throw error;
+      } catch (e) {
+        console.warn('[Calculate] bar crew change failed:', e instanceof Error ? e.message : String(e));
+        showAlert('Could not change the bar', 'Try again in a minute.');
+        return;
+      } finally {
+        setBarBusy(false);
+      }
+    }
+    setBarPots((prev) => prev.map((p) => (p.name === potName ? { ...p, staffIds: ids } : p)));
+    if (addId) {
+      const h = pushHours[addId];
+      setBarHours((prev) => ({ ...prev, [addId]: h !== undefined ? String(h) : '' }));
+      if (h !== undefined) setPushFilledIds((prev) => new Set(prev).add(addId));
+      setBarEdits((prev) => ({ ...prev, [addId]: `Put on ${potName} in place of ${nameOf(removeId)}, who had no punch or shift in Push` }));
+    }
+    setSwapFor(null);
+    setSummary(null);
+    setAutoNote(null);
   }
 
   // ── New Shift modal helpers ───────────────────────────────────────────────
@@ -846,7 +915,7 @@ export default function CalculateScreen() {
       );
       setReportCheck(null);
       setReportValues({});
-      setBarPots([]);
+      setBarPots([]); setBarEdits({}); setSwapFor(null);
       setBarHours({});
       setBarResult(null);
 
@@ -947,6 +1016,7 @@ export default function CalculateScreen() {
       if (repInvokeErr) throw repInvokeErr;
       const st = rep?.report_status;
       setReportStatus(st === 'loaded' || st === 'waiting' || st === 'none' ? st : (rep?.report_id ? 'loaded' : 'none'));
+      setNightReportId(typeof rep?.report_id === 'string' ? rep.report_id : null);
       const lines = (rep?.lines ?? []) as Array<{
         staff_member_id: string;
         net_sales_cents: number;
@@ -967,9 +1037,10 @@ export default function CalculateScreen() {
         };
       }
       pots = ((rep?.bar_pots ?? []) as Array<{
-        name: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number; cash_due_cents?: number | null; comps_cents?: number | null;
+        name: string; key?: string; staff_ids: string[]; net_sales_cents: number; tips_cents: number; cash_due_cents?: number | null; comps_cents?: number | null;
       }>).map((p) => ({
         name: p.name,
+        key: p.key,
         staffIds: p.staff_ids ?? [],
         salesCents: p.net_sales_cents ?? 0,
         tipsCents: p.tips_cents ?? 0,
@@ -1346,7 +1417,8 @@ export default function CalculateScreen() {
     if (noHours.length > 0) {
       showAlert(
         'Bartender hours missing',
-        `Bar tips are split by hours. Push has no hours for: ${noHours.map((c) => c.name).join(', ')}.`,
+        `Bar tips are split by hours. Push has no hours for: ${noHours.map((c) => c.name).join(', ')}. ` +
+          'Under Bar, type their hours, swap them for whoever worked, or remove them.',
       );
       return;
     }
@@ -1607,8 +1679,18 @@ export default function CalculateScreen() {
     for (const a of hourShares) {
       if (seen.has(a.staffId) || a.calculatedAmount <= 0 || a.hoursWorked <= 0) continue;
       seen.add(a.staffId);
-      if (!pushFilledIds.has(a.staffId)) add(a.staffId, a.name, `Hours typed in, not from Push (${a.hoursWorked}h)`);
+      if (!pushFilledIds.has(a.staffId)) {
+        add(a.staffId, a.name, pushLoadedForNight && !inPushTonight(a.staffId)
+          ? `No punch or shift in Push this night; hours typed in (${a.hoursWorked}h)`
+          : `Hours typed in, not from Push (${a.hoursWorked}h)`);
+      }
       else if (hoursSourceOf(a.staffId) === 'no_punch') add(a.staffId, a.name, `No punch in Push; scheduled hours used (${a.hoursWorked}h)`);
+    }
+    for (const [id, change] of Object.entries(barEdits)) {
+      if (barCrewIds.has(id)) add(id, nameOf(id), change);
+    }
+    for (const m of doubleDuty) {
+      add(m.id, m.name, `Managed and took tables; Push has ${pushHours[m.id]}h under one position`);
     }
     return flags;
   }
@@ -1989,7 +2071,7 @@ export default function CalculateScreen() {
       setSummary(null);
       setHousePoolAllocations(null);
       setBarResult(null);
-      setBarPots([]);
+      setBarPots([]); setBarEdits({}); setSwapFor(null);
       setBarHours({});
       setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
       setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
@@ -2180,6 +2262,23 @@ export default function CalculateScreen() {
               Fix this below, then press Calculate Tips.
             </Text>
           )}
+        </View>
+      )}
+      {!correction && activeShiftId && (barNotInPush.length > 0 || doubleDuty.length > 0) && (
+        <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 12, gap: 6, borderWidth: 1, borderColor: AMBER }]}>
+          <Text style={{ color: AMBER, fontWeight: '700' }}>Needs a look before you pay</Text>
+          {barNotInPush.map((id) => (
+            <Text key={`bar-${id}`} style={{ color: MUTED, lineHeight: 19 }}>
+              • {nameOf(id)} is on {barPots.find((p) => p.staffIds.includes(id))?.name ?? 'the bar'}, but Push has no punch or shift for them this night.
+              Under Bar: type their hours, swap them for whoever worked, or remove them.
+            </Text>
+          ))}
+          {doubleDuty.map((m) => (
+            <Text key={`dd-${m.id}`} style={{ color: MUTED, lineHeight: 19 }}>
+              • {m.name} managed and took tables tonight. Push has {pushHours[m.id]}h under one position. If part of that was serving,
+              lower their hours under Support Staff to the managing hours. Their payout is held for approval either way.
+            </Text>
+          ))}
         </View>
       )}
       {correction && (
@@ -2472,6 +2571,39 @@ export default function CalculateScreen() {
                         <Text style={styles.staffRole}>On {p.name}</Text>
                         {pushFilledIds.has(id) && <Text style={[styles.pushBadge, hoursSourceOf(id) === 'no_punch' && { color: AMBER }]}>{hoursTag(id)}</Text>}
                       </View>
+                      {barNotInPush.includes(id) && !correction && (
+                        <View style={{ marginTop: 4 }}>
+                          <Text style={[styles.staffRole, { color: AMBER }]}>
+                            No punch or shift in Push this night. Type their hours (held for approval), swap them for whoever worked, or remove them.
+                          </Text>
+                          <View style={{ flexDirection: 'row', gap: 18, marginTop: 6 }}>
+                            <Pressable
+                              disabled={barBusy}
+                              onPress={() => setSwapFor(swapFor?.id === id && swapFor.pot === p.name ? null : { pot: p.name, id })}
+                            >
+                              <Text style={{ color: BLUE, fontWeight: '700' }}>{swapFor?.id === id && swapFor.pot === p.name ? 'Close ▴' : 'Swap ▾'}</Text>
+                            </Pressable>
+                            <Pressable disabled={barBusy} onPress={() => changeBarCrew(p.name, id, null)}>
+                              <Text style={{ color: BLUE, fontWeight: '700' }}>Remove</Text>
+                            </Pressable>
+                          </View>
+                          {swapFor?.id === id && swapFor.pot === p.name && (
+                            <View style={{ marginTop: 8, gap: 10 }}>
+                              {swapOptions.length === 0 && (
+                                <Text style={styles.staffRole}>Nobody else not already paid has Push hours this night. Type their hours instead.</Text>
+                              )}
+                              {swapOptions.map((o) => (
+                                <Pressable key={o.id} disabled={barBusy} onPress={() => changeBarCrew(p.name, id, o.id)}>
+                                  <Text style={styles.staffName}>
+                                    {o.name}
+                                    <Text style={styles.staffRole}>  {o.role ? `${o.role} · ` : ''}{o.hours}h in Push</Text>
+                                  </Text>
+                                </Pressable>
+                              ))}
+                            </View>
+                          )}
+                        </View>
+                      )}
                     </View>
                     <TextInput
                       style={[styles.hoursInput, pushFilledIds.has(id) && styles.hoursInputPush]}

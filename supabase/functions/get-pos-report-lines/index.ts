@@ -96,7 +96,7 @@ Deno.serve(async (req: Request) => {
 
     const { data: rows, error: linesErr } = await admin
       .from('pos_report_lines')
-      .select('pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents, cash_due_cents, comps_cents, tenders')
+      .select('pos_employee_key, pos_employee_name, account_kind, staff_member_id, bar_staff_ids, net_sales_cents, card_tips_cents, cash_tips_cents, cash_due_cents, comps_cents, tenders')
       .eq('report_id', report.id);
     if (linesErr) throw new Error(`lines lookup failed: ${linesErr.message}`);
 
@@ -138,6 +138,8 @@ Deno.serve(async (req: Request) => {
       .filter((r) => r.account_kind === 'bar')
       .map((r) => ({
         name: r.pos_employee_name,
+        // The account's key on the report, so Calculate can change who worked it.
+        key: r.pos_employee_key,
         staff_ids: r.bar_staff_ids ?? [],
         net_sales_cents: r.net_sales_cents ?? 0,
         tips_cents: (r.card_tips_cents ?? 0) + (r.cash_tips_cents ?? 0),
