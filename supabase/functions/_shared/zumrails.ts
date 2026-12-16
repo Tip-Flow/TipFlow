@@ -27,11 +27,18 @@ function zrError(label: string, status: number, rawText: string): Error {
   try {
     const parsed = JSON.parse(rawText);
     // Zum Rails puts the reason in different places depending on the error.
-    const ex = parsed?.responseException ?? parsed?.ResponseException ?? {};
+    const ex0 = parsed?.responseException ?? parsed?.ResponseException ?? {};
+    // exceptionMessage can itself be a validation problem: { title, errors: { Field: [msg] } }.
+    const em = ex0?.exceptionMessage ?? ex0?.ExceptionMessage;
+    const ex = em && typeof em === 'object'
+      ? { exceptionMessage: em.title ?? em.Title, validationErrors: em.errors ?? em.Errors }
+      : ex0;
     const errs = parsed?.errors ?? parsed?.Errors ?? ex?.validationErrors ?? ex?.ValidationErrors;
     const fromErrs = Array.isArray(errs)
       ? errs.map((e: unknown) => (typeof e === 'string' ? e : (e as Record<string, unknown>)?.message ?? (e as Record<string, unknown>)?.Message ?? (e as Record<string, unknown>)?.reason ?? '')).filter(Boolean).join('; ')
-      : errs && typeof errs === 'object' ? Object.values(errs).flat().join('; ') : '';
+      : errs && typeof errs === 'object'
+        ? Object.entries(errs as Record<string, unknown>).map(([k, v]) => `${k}: ${[v].flat().join(', ')}`).join('; ')
+        : '';
     const msg = [parsed?.message ?? parsed?.Message, ex?.exceptionMessage ?? ex?.ExceptionMessage, fromErrs, parsed?.title]
       .filter((m) => typeof m === 'string' && m.trim()).join(' — ');
     detail = msg.slice(0, 240);

@@ -299,7 +299,7 @@ Deno.serve(async (req: Request) => {
           firstName,
           lastName,
           // Sandbox only: staff added without an email still get a test user.
-          email: (staff.email as string) || `sandbox+${staff.id}@mise.ltd`,
+          email: (staff.email as string) || `sandbox.${String(staff.id).slice(0, 8)}@mise.ltd`,
           institutionNumber: '003',
           transitNumber: '00002',
           accountNumber: '3456789',
