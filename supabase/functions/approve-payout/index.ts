@@ -29,10 +29,10 @@ Deno.serve(async (req: Request) => {
     new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
 
   try {
-    let body: { action?: unknown; location_id?: unknown; allocation_id?: unknown; decision?: unknown; note?: unknown; alert_id?: unknown; cents?: unknown };
+    let body: { action?: unknown; location_id?: unknown; allocation_id?: unknown; decision?: unknown; note?: unknown; alert_id?: unknown; cents?: unknown; names?: unknown };
     try { body = await req.json(); } catch { throw new HttpError(400, 'Invalid request body'); }
     const action = String(body.action ?? '');
-    if (!['list', 'decide', 'alerts', 'resolve', 'log', 'get_limit', 'set_limit'].includes(action)) throw new HttpError(400, 'Unknown action');
+    if (!['list', 'decide', 'alerts', 'resolve', 'log', 'get_limit', 'set_limit', 'get_comps', 'set_comps'].includes(action)) throw new HttpError(400, 'Unknown action');
 
     const admin = createClient(
       Deno.env.get('SUPABASE_URL') ?? '',
@@ -117,6 +117,23 @@ Deno.serve(async (req: Request) => {
           before: c.before, after: c.after,
         })),
       });
+    }
+
+    // Comps and promos nobody tips out on: the payment names on this
+    // restaurant's cashout (matched on the start of each name).
+    if (action === 'get_comps' || action === 'set_comps') {
+      await mustReview(locArg);
+      if (action === 'set_comps') {
+        if (!Array.isArray(body.names)) throw new HttpError(400, 'names must be a list');
+        const names = [...new Set((body.names as unknown[])
+          .map((n) => String(n ?? '').trim().slice(0, 60))
+          .filter((n) => n.length >= 2))].slice(0, 200);
+        const { error } = await admin.from('locations').update({ comp_tenders: names }).eq('id', locArg);
+        if (error) throw new Error(`saving comps failed: ${error.message}`);
+        console.log('[approve-payout] comps', locArg, '→', names.length, 'names | by', user.id);
+      }
+      const { data: loc } = await admin.from('locations').select('comp_tenders').eq('id', locArg).maybeSingle();
+      return respond({ names: (loc?.comp_tenders ?? []) as string[] });
     }
 
     if (action === 'get_limit' || action === 'set_limit') {

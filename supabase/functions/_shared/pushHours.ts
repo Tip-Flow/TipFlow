@@ -35,8 +35,9 @@ export interface PushHoursEntry {
   // Each block of hours as Push sent it (position, labour type), so a person
   // who worked several positions in a night can be paid by position.
   parts?: Array<{ hours: number; position: string; labour_type: string; cost_center: string; counted: boolean }>;
-  // 'schedule' when the hours are a salaried person's scheduled shift (see below).
-  hours_source?: 'punches' | 'schedule';
+  // 'schedule': a salaried person's scheduled shift. 'no_punch': scheduled but
+  // no punch in Push, so the scheduled hours are used and need approval.
+  hours_source?: 'punches' | 'schedule' | 'no_punch';
 }
 
 // Salaried staff come through Push's labour report as one 'reg' line of their
@@ -154,27 +155,45 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
     });
   }
 
-  // Salaried people: use their scheduled shift for this date (0 if they
-  // weren't scheduled: the even salary split isn't hours worked).
+  // Push's published schedule for this date: used for salaried people (their
+  // labour line is an even salary split, not hours worked) and for anyone in
+  // Mise who was scheduled but has no punch at all (the GM is asked to approve).
+  let shifts: Awaited<ReturnType<typeof getScheduledShifts>> = [];
+  let scheduleOk = false;
+  try {
+    shifts = (await getScheduledShifts(pushCompanyId, date, date)).filter((s) => s.published && s.start.startsWith(date));
+    scheduleOk = true;
+  } catch (e) {
+    console.warn('[pushHours] schedule lookup failed; hours left as Push sent them:', e instanceof Error ? e.message : String(e));
+  }
+  const scheduledHours = (id: string) =>
+    Math.round(shifts.filter((s) => s.employeeId === id).reduce((t, s) => t + shiftHours(s), 0) * 100) / 100;
+
+  // Salaried people: their scheduled shift (0 if they weren't scheduled).
   const salariedKeys = [...partsPerEmployee].filter(([key, parts]) => key.startsWith('id:') && looksSalaried(parts)).map(([key]) => key);
-  if (salariedKeys.length) {
-    let shifts: Awaited<ReturnType<typeof getScheduledShifts>> = [];
-    let scheduleOk = false;
-    try {
-      shifts = (await getScheduledShifts(pushCompanyId, date, date)).filter((s) => s.published && s.start.startsWith(date));
-      scheduleOk = true;
-    } catch (e) {
-      console.warn('[pushHours] schedule lookup failed; salaried hours left as Push sent them:', e instanceof Error ? e.message : String(e));
+  if (scheduleOk) {
+    for (const key of salariedKeys) {
+      const cur = hoursPerEmployee.get(key);
+      if (cur) hoursPerEmployee.set(key, { ...cur, hours: scheduledHours(key.slice(3)) });
+      salariedFromSchedule.add(key);
     }
-    if (scheduleOk) {
-      for (const key of salariedKeys) {
-        const id = key.slice(3);
-        const mine = shifts.filter((s) => s.employeeId === id);
-        const scheduled = Math.round(mine.reduce((t, s) => t + shiftHours(s), 0) * 100) / 100;
-        const cur = hoursPerEmployee.get(key);
-        if (cur) hoursPerEmployee.set(key, { ...cur, hours: scheduled });
-        salariedFromSchedule.add(key);
-      }
+  }
+
+  // Scheduled but no punch: someone linked to Mise with a shift on the
+  // schedule and no worked hours from Push. Use the scheduled hours, marked so
+  // Calculate holds their payout for approval.
+  const noPunch = new Set<string>();
+  if (scheduleOk) {
+    const staffName = new Map<string, string>((staffRows ?? []).map((r: { id: string; name: string }) => [r.id, String(r.name)]));
+    for (const id of new Set(shifts.map((s) => s.employeeId))) {
+      const key = `id:${id}`;
+      if (hoursPerEmployee.has(key)) continue;
+      const staffId = links.get(key);
+      if (!staffId) continue;
+      const hours = scheduledHours(id);
+      if (hours <= 0) continue;
+      hoursPerEmployee.set(key, { name: staffName.get(staffId) ?? key, hours, positionName: '' });
+      noPunch.add(key);
     }
   }
 
@@ -198,7 +217,7 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
     employees.push({
       employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey,
       parts: partsPerEmployee.get(pushKey) ?? [],
-      hours_source: salariedFromSchedule.has(pushKey) ? 'schedule' : 'punches',
+      hours_source: noPunch.has(pushKey) ? 'no_punch' : salariedFromSchedule.has(pushKey) ? 'schedule' : 'punches',
     });
   }
 

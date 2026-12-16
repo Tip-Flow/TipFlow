@@ -230,7 +230,12 @@ function normalizeName(name: string): string {
 
 // One person's hours from Push for a night. push_key is how a link to a Mise
 // staff member is remembered ('id:<Push id>' or 'name:<name>').
-type PushEntry = { staff_member_id: string | null; hours: number; employee_name?: string; push_key?: string };
+type PushEntry = {
+  staff_member_id: string | null; hours: number; employee_name?: string; push_key?: string;
+  // Where the hours came from: punches, a salaried person's schedule, or the
+  // schedule because there was no punch (held for approval).
+  hours_source?: 'punches' | 'schedule' | 'no_punch';
+};
 
 // Hours worth a second look before payout: a stray punch or a missed clock-out.
 const ODD_HOURS_MIN = 0.5;
@@ -404,6 +409,15 @@ export default function CalculateScreen() {
   // whatever shift date the manager loads (not just today's date)
   const [pushCache, setPushCache] = useState<PushEntry[] | null>(null);
   const [pushCacheDate, setPushCacheDate] = useState<string | null>(null);
+  // Staff id -> where tonight's hours came from (see PushEntry.hours_source).
+  const hoursSourceOf = (staffId: string): PushEntry['hours_source'] => {
+    if (!pushCache || pushCacheDate !== shiftDate) return undefined;
+    return pushCache.find((e) => e.staff_member_id === staffId)?.hours_source;
+  };
+  const hoursTag = (staffId: string): string => {
+    const src = hoursSourceOf(staffId);
+    return src === 'schedule' ? 'Schedule' : src === 'no_punch' ? 'Schedule · no punch' : 'Push';
+  };
   // Push hours for the loaded shift's date (kept per night by the nightly sync).
   const [pushInfo, setPushInfo] = useState<{ date: string; count: number; totalHours: number; syncedAt: string | null } | null>(null);
   const [refreshingPush, setRefreshingPush] = useState(false);
@@ -1594,6 +1608,7 @@ export default function CalculateScreen() {
       if (seen.has(a.staffId) || a.calculatedAmount <= 0 || a.hoursWorked <= 0) continue;
       seen.add(a.staffId);
       if (!pushFilledIds.has(a.staffId)) add(a.staffId, a.name, `Hours typed in, not from Push (${a.hoursWorked}h)`);
+      else if (hoursSourceOf(a.staffId) === 'no_punch') add(a.staffId, a.name, `No punch in Push; scheduled hours used (${a.hoursWorked}h)`);
     }
     return flags;
   }
@@ -2087,7 +2102,7 @@ export default function CalculateScreen() {
               editable={s.included && !(hoursLocked && pushFilledIds.has(s.id))}
             />
             {pushFilledIds.has(s.id) && (
-              <Text style={styles.pushBadgeSmall}>Push</Text>
+              <Text style={[styles.pushBadgeSmall, hoursSourceOf(s.id) === 'no_punch' && { color: AMBER }]}>{hoursTag(s.id)}</Text>
             )}
           </View>
           <View style={{ width: COL_ON, flexShrink: 0, alignItems: 'center', justifyContent: 'center' }}>
@@ -2402,7 +2417,7 @@ export default function CalculateScreen() {
                       <View style={styles.inputLabelRow}>
                         <Text style={styles.inputLabel}>Hours</Text>
                         {pushFilledIds.has(s.id) && (
-                          <Text style={styles.pushBadge}>Push</Text>
+                          <Text style={[styles.pushBadge, hoursSourceOf(s.id) === 'no_punch' && { color: AMBER }]}>{hoursTag(s.id)}</Text>
                         )}
                       </View>
                       <TextInput
@@ -2455,7 +2470,7 @@ export default function CalculateScreen() {
                       <Text style={styles.staffName}>{person?.name ?? 'Unknown'}</Text>
                       <View style={styles.staffRoleRow}>
                         <Text style={styles.staffRole}>On {p.name}</Text>
-                        {pushFilledIds.has(id) && <Text style={styles.pushBadge}>Push</Text>}
+                        {pushFilledIds.has(id) && <Text style={[styles.pushBadge, hoursSourceOf(id) === 'no_punch' && { color: AMBER }]}>{hoursTag(id)}</Text>}
                       </View>
                     </View>
                     <TextInput

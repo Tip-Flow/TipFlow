@@ -64,6 +64,9 @@ export function OwnerControls({ locationId }: { locationId: string | null }) {
   const [showLog, setShowLog] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState('');
+  const [comps, setComps] = useState('');
+  const [compCount, setCompCount] = useState<number | null>(null);
+  const [compMsg, setCompMsg] = useState('');
 
   const call = useCallback(async (body: object) => {
     const { data, error } = await supabase.functions.invoke('approve-payout', { body });
@@ -78,10 +81,16 @@ export function OwnerControls({ locationId }: { locationId: string | null }) {
   const load = useCallback(async () => {
     if (!locationId) return;
     try {
-      const [a, l] = await Promise.all([
+      const [a, l, c] = await Promise.all([
         call({ action: 'alerts', location_id: locationId }),
         call({ action: 'get_limit', location_id: locationId }),
+        call({ action: 'get_comps', location_id: locationId }).catch(() => null),
       ]);
+      if (c) {
+        const names = (c.names ?? []) as string[];
+        setComps(names.join('\n'));
+        setCompCount(names.length);
+      }
       setAlerts((a?.alerts ?? []) as Alert[]);
       const cents = l?.cents ?? null;
       setSavedLimit(cents);
@@ -115,6 +124,23 @@ export function OwnerControls({ locationId }: { locationId: string | null }) {
       setMessage(out?.cents ? `Saved: any payout over ${money(out.cents)} now waits for approval.` : 'Saved: no limit.');
     } catch (e) {
       setMessage(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveComps() {
+    setBusy('comps');
+    setCompMsg('');
+    try {
+      const names = comps.split('\n').map((n) => n.trim()).filter((n) => n.length > 0);
+      const out = await call({ action: 'set_comps', location_id: locationId, names });
+      const saved = (out?.names ?? []) as string[];
+      setComps(saved.join('\n'));
+      setCompCount(saved.length);
+      setCompMsg(`Saved: ${saved.length} comp/promo names. Nights reviewed from now on use this list.`);
+    } catch (e) {
+      setCompMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
@@ -178,6 +204,30 @@ export function OwnerControls({ locationId }: { locationId: string | null }) {
       </View>
       <Text style={s.sub}>{savedLimit ? `Now: over ${money(savedLimit)} needs approval.` : 'Now: no limit.'}</Text>
       {!!message && <Text style={s.msg}>{message}</Text>}
+
+      {/* Comps and promos */}
+      <Text style={[s.heading, { marginTop: 12 }]}>Comps and promos</Text>
+      <Text style={s.sub}>
+        Payment names on this restaurant's cashout that nobody tips out on, one per line, as they appear on the cashout
+        (e.g. Promo - Manager, Walk Out). Mise matches the start of each name, so cut-off names still count.
+      </Text>
+      <TextInput
+        style={[s.input, { minHeight: 140, textAlignVertical: 'top', flex: 0 }]}
+        value={comps}
+        onChangeText={setComps}
+        multiline
+        placeholder={'Promo - Manager\nWalk Out\nMeal - Kitchen'}
+        placeholderTextColor={MUTED}
+        autoCapitalize="none"
+        autoCorrect={false}
+      />
+      <View style={s.row}>
+        <Text style={s.sub}>{compCount === null ? '' : `Now: ${compCount} names.`}</Text>
+        <Pressable onPress={saveComps} disabled={busy === 'comps'} style={s.saveBtn}>
+          {busy === 'comps' ? <ActivityIndicator color="#fff" /> : <Text style={s.saveText}>Save</Text>}
+        </Pressable>
+      </View>
+      {!!compMsg && <Text style={s.msg}>{compMsg}</Text>}
 
       {/* Change log */}
       <Pressable onPress={openLog} style={[s.smallBtn, { alignSelf: 'flex-start', marginTop: 12 }]}>
