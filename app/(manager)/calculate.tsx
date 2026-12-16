@@ -1414,6 +1414,11 @@ export default function CalculateScreen() {
       return;
     }
     const noHours = crew.filter((c) => c.hours <= 0);
+    // The "Needs a look" box already explains bartenders Push has no record of.
+    if (noHours.length > 0 && quiet && noHours.every((c) => barNotInPush.includes(c.staffId))) {
+      setAutoNote(null);
+      return;
+    }
     if (noHours.length > 0) {
       showAlert(
         'Bartender hours missing',
