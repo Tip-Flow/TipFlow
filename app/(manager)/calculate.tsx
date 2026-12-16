@@ -2653,7 +2653,7 @@ export default function CalculateScreen() {
                   <View style={styles.staffRoleRow}>
                     <Text style={styles.staffRole}>{ROLE_LABELS[s.role] ?? s.role}</Text>
                     {pushFilledIds.has(s.id) && (
-                      <Text style={styles.pushBadge}>Push</Text>
+                      <Text style={[styles.pushBadge, hoursSourceOf(s.id) === 'no_punch' && { color: AMBER }]}>{hoursTag(s.id)}</Text>
                     )}
                   </View>
                   {s.reportTipsCents > 0 && (
