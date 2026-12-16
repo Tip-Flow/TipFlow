@@ -52,6 +52,11 @@ const ROLES: { value: Role; label: string; icon: string }[] = [
   { value: 'chef',      label: 'Chef / Sous / KM',       icon: '🧑‍🍳' },
 ];
 
+function roleName(role: string): string {
+  const r = ROLES.find((x) => x.value === (role ?? '').toLowerCase());
+  return r ? `${r.icon} ${r.label}` : role;
+}
+
 interface StaffMember {
   id: string;
   name: string;
@@ -133,12 +138,14 @@ function StaffCard({
   onSendInvite,
   onRemove,
   onSetMethod,
+  onEditRole,
 }: {
   member: StaffMember;
   isLast: boolean;
   onSendInvite: (m: StaffMember) => void;
   onRemove: (m: StaffMember) => void;
   onSetMethod: (m: StaffMember, method: 'eft' | 'cash') => void;
+  onEditRole: (m: StaffMember) => void;
 }) {
   const color = avatarColor(member.id);
   const showResend = !!member.inviteSentAt && member.status === 'unlinked';
@@ -160,7 +167,11 @@ function StaffCard({
             </Pressable>
           </View>
         </View>
-        <Text style={styles.staffMeta}>{member.role} · {member.location}</Text>
+        <Pressable onPress={() => onEditRole(member)} hitSlop={6}>
+          <Text style={styles.staffMeta}>
+            {roleName(member.role)} <Text style={{ color: BLUE, fontWeight: '700' }}>Change ▾</Text> · {member.location}
+          </Text>
+        </Pressable>
         {member.email ? (
           <Text style={styles.staffEmail}>{member.email}</Text>
         ) : null}
@@ -196,11 +207,13 @@ function StaffGridCard({
   onSendInvite,
   onRemove,
   onSetMethod,
+  onEditRole,
 }: {
   member: StaffMember;
   onSendInvite: (m: StaffMember) => void;
   onRemove: (m: StaffMember) => void;
   onSetMethod: (m: StaffMember, method: 'eft' | 'cash') => void;
+  onEditRole: (m: StaffMember) => void;
 }) {
   const color = avatarColor(member.id);
   const showResend = !!member.inviteSentAt && member.status === 'unlinked';
@@ -220,7 +233,11 @@ function StaffGridCard({
         </View>
       </View>
       <Text style={styles.gridName}>{member.name}</Text>
-      <Text style={styles.gridMeta}>{member.role} · {member.location}</Text>
+      <Pressable onPress={() => onEditRole(member)} hitSlop={6}>
+        <Text style={styles.gridMeta}>
+          {roleName(member.role)} <Text style={{ color: BLUE, fontWeight: '700' }}>Change ▾</Text> · {member.location}
+        </Text>
+      </Pressable>
       {member.email ? (
         <Text style={styles.gridEmail}>{member.email}</Text>
       ) : null}
@@ -274,6 +291,8 @@ export default function StaffScreen() {
 
   // Remove staff state
   const [confirmRemove, setConfirmRemove] = useState<StaffMember | null>(null);
+  const [editRole, setEditRole] = useState<StaffMember | null>(null);
+  const [savingRole, setSavingRole] = useState(false);
   const [removing, setRemoving] = useState(false);
 
   // Toast banner
@@ -350,6 +369,22 @@ export default function StaffScreen() {
   }
 
   // EFT or cash: saved straight away; Payouts and Pay via EFT follow it.
+  // A role decides how someone is paid in Calculate (server, house pool,
+  // manager, chef), so it is changed here and takes effect on the next night.
+  async function handleSetRole(member: StaffMember, role: Role) {
+    if (role === member.role) { setEditRole(null); return; }
+    setSavingRole(true);
+    const { error } = await supabase.from('staff_members').update({ role }).eq('id', member.id);
+    setSavingRole(false);
+    if (error) {
+      showToast(`Role not changed: ${error.message}`, true);
+      return;
+    }
+    setEditRole(null);
+    setStaff((prev) => prev.map((m) => (m.id === member.id ? { ...m, role } : m)));
+    showToast(`${member.name} is now ${ROLES.find((r) => r.value === role)?.label ?? role}.`);
+  }
+
   async function handleSetMethod(member: StaffMember, method: 'eft' | 'cash') {
     const before = member.payoutMethod;
     setStaff((prev) => prev.map((m) => (m.id === member.id ? { ...m, payoutMethod: method } : m)));
@@ -582,6 +617,36 @@ export default function StaffScreen() {
     </KeyboardAvoidingView>
   );
 
+  // Change-role sheet
+  const editRoleContent = editRole ? (
+    <KeyboardAvoidingView style={styles.modalOverlay} behavior={undefined}>
+      <Pressable style={styles.modalBackdrop} onPress={() => setEditRole(null)} />
+      <View style={[styles.modalSheet, styles.confirmSheet]}>
+        <View style={styles.modalHandle} />
+        <Text style={styles.modalTitle}>Role for {editRole.name}</Text>
+        <Text style={styles.modalSubtitle}>
+          Managers and chefs share the house pool by hours. Managers tip out only when they take tables; chefs never tip out.
+        </Text>
+        <View style={styles.roleGrid}>
+          {ROLES.map(({ value, label, icon }) => {
+            const selected = (editRole.role ?? '').toLowerCase() === value;
+            return (
+              <Pressable key={value} disabled={savingRole}
+                style={[styles.roleChip, selected && styles.roleChipSelected, savingRole && { opacity: 0.5 }]}
+                onPress={() => handleSetRole(editRole, value)}>
+                <Text style={styles.roleIcon}>{icon}</Text>
+                <Text style={[styles.roleLabel, selected && styles.roleLabelSelected]}>{label}</Text>
+              </Pressable>
+            );
+          })}
+        </View>
+        <Pressable style={styles.cancelBtn} onPress={() => setEditRole(null)}>
+          <Text style={styles.cancelBtnText}>Cancel</Text>
+        </Pressable>
+      </View>
+    </KeyboardAvoidingView>
+  ) : null;
+
   // Confirm-remove sheet
   const confirmRemoveContent = confirmRemove ? (
     <KeyboardAvoidingView style={styles.modalOverlay} behavior={undefined}>
@@ -666,7 +731,7 @@ export default function StaffScreen() {
             <View style={styles.cardGrid}>
               {shownStaff.map(member => (
                 <StaffGridCard key={member.id} member={member}
-                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
+                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} onEditRole={setEditRole} />
               ))}
             </View>
           ) : (
@@ -674,7 +739,7 @@ export default function StaffScreen() {
               <View style={styles.listDivider} />
               {shownStaff.map((member, index) => (
                 <StaffCard key={member.id} member={member} isLast={index === shownStaff.length - 1}
-                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} />
+                  onSendInvite={handleSendInvite} onRemove={setConfirmRemove} onSetMethod={handleSetMethod} onEditRole={setEditRole} />
               ))}
             </View>
           )}
@@ -696,6 +761,17 @@ export default function StaffScreen() {
       ) : (
         <Modal visible={modalVisible} transparent animationType="slide" onRequestClose={resetModal}>
           {addSheetContent}
+        </Modal>
+      )}
+
+      {/* Change Role Modal */}
+      {Platform.OS === 'web' ? (
+        editRole ? (
+          <View style={[StyleSheet.absoluteFillObject, { zIndex: 50 }]}>{editRoleContent}</View>
+        ) : null
+      ) : (
+        <Modal visible={!!editRole} transparent animationType="fade" onRequestClose={() => setEditRole(null)}>
+          {editRoleContent ?? <View />}
         </Modal>
       )}
 
