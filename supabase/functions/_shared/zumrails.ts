@@ -26,8 +26,15 @@ function zrError(label: string, status: number, rawText: string): Error {
   let detail = '';
   try {
     const parsed = JSON.parse(rawText);
-    const msg = parsed?.message ?? parsed?.Message ?? '';
-    if (typeof msg === 'string') detail = msg.slice(0, 200);
+    // Zum Rails puts the reason in different places depending on the error.
+    const ex = parsed?.responseException ?? parsed?.ResponseException ?? {};
+    const errs = parsed?.errors ?? parsed?.Errors ?? ex?.validationErrors ?? ex?.ValidationErrors;
+    const fromErrs = Array.isArray(errs)
+      ? errs.map((e: unknown) => (typeof e === 'string' ? e : (e as Record<string, unknown>)?.message ?? (e as Record<string, unknown>)?.Message ?? (e as Record<string, unknown>)?.reason ?? '')).filter(Boolean).join('; ')
+      : errs && typeof errs === 'object' ? Object.values(errs).flat().join('; ') : '';
+    const msg = [parsed?.message ?? parsed?.Message, ex?.exceptionMessage ?? ex?.ExceptionMessage, fromErrs, parsed?.title]
+      .filter((m) => typeof m === 'string' && m.trim()).join(' — ');
+    detail = msg.slice(0, 240);
   } catch { /* not JSON, leave detail empty */ }
   return new Error(`Zum Rails ${label} failed (${status})${detail ? `: ${detail}` : ''}`);
 }

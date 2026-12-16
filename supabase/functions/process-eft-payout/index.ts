@@ -298,7 +298,8 @@ Deno.serve(async (req: Request) => {
         zumUserId = await createUser({
           firstName,
           lastName,
-          email: staff.email as string,
+          // Sandbox only: staff added without an email still get a test user.
+          email: (staff.email as string) || `sandbox+${staff.id}@mise.ltd`,
           institutionNumber: '003',
           transitNumber: '00002',
           accountNumber: '3456789',
