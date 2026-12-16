@@ -207,6 +207,8 @@ function PayButton({ shift, busy, onPay, onResume }: {
   const payable = shift.allocations.filter((c) => c.approval !== 'declined' &&
     (isCash(c.payout_method) ? c.calculated_amount > 0 : c.calculated_amount > EFT_FEE_CENTS));
   const sent = payable.filter((c) => c.paid).length;
+  // Resume only does EFT; with only cash left there's nothing for it to do.
+  const eftLeft = payable.some((c) => !c.paid && !isCash(c.payout_method));
   if (shift.status === 'paying') {
     const running = isRunning(shift);
     return (
@@ -214,7 +216,7 @@ function PayButton({ shift, busy, onPay, onResume }: {
         <Text style={[styles.tableMoreStaff, { color: running ? BLUE : AMBER }]}>
           {running ? `Paying… ${sent} of ${payable.length} sent` : (shift.payout_note ?? `${sent} of ${payable.length} sent`)}
         </Text>
-        {!running && (
+        {!running && eftLeft && (
           <Pressable style={[styles.payBtn, busy && styles.payBtnDisabled]} disabled={busy} onPress={onResume}>
             {busy ? <ActivityIndicator size="small" color={BG} /> : <Text style={styles.payBtnText}>Resume payout</Text>}
           </Pressable>
