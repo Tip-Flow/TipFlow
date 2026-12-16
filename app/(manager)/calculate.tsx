@@ -168,12 +168,17 @@ interface ReportValue {
  */
 function cashKeptCents(tipsCents: number, cashDueCents: number | null): number {
   if (cashDueCents === null || !Number.isFinite(cashDueCents)) return 0;
-  return Math.max(0, tipsCents + cashDueCents);
+  // Never more than their tips: cash beyond that (a positive cash due) is the
+  // restaurant's sales money in the till, settled at cashout, not owed later.
+  const kept = Math.min(Math.max(0, tipsCents), Math.max(0, tipsCents + cashDueCents));
+  // Under $1 is the cashout's own rounding, not cash anyone kept.
+  return kept < 100 ? 0 : kept;
 }
 
 type PaidBarPot = BarPotResult & {
-  cashKeptCents: number; // what the bar already took home in cash
-  owesCents: number;     // the bar owes the house this (cash kept was more than its share)
+  cashKeptCents: number; // the bar's tips it already took home in cash
+  owesCents: number;     // the bar's tip-out it still owes (it had no tips left to pay it from)
+  debtShares: HousePoolAllocation[]; // that tip-out, split by hours among the bar's crew
 };
 
 interface BarResult {
@@ -1456,15 +1461,20 @@ export default function CalculateScreen() {
       const paidPots: PaidBarPot[] = pots.map((p, i) => {
         const src = barPots[i];
         const kept = src ? cashKeptCents(src.tipsCents, src.cashDueCents) : 0;
-        if (kept <= 0) return { ...p, cashKeptCents: 0, owesCents: 0 };
+        if (kept <= 0) return { ...p, cashKeptCents: 0, owesCents: 0, debtShares: [] };
         const left = p.netCents - kept;
         const potCrew = crew.filter((c) => src.staffIds.includes(c.staffId));
+        // The bar already walked with its tips in cash; its own tip-out (e.g. to
+        // the house) is still owed and comes off its crew's share of the
+        // servers' bar tip-out, by hours. Nothing carries to other nights.
+        const owes = Math.max(0, -left);
         return {
           ...p,
           cashKeptCents: kept,
-          owesCents: Math.max(0, -left),
+          owesCents: owes,
           netCents: Math.max(0, left),
           shares: splitByHours(Math.max(0, left), potCrew),
+          debtShares: owes > 0 ? splitByHours(owes, potCrew) : [],
         };
       });
       const toHouseCents = pots.reduce((sum, p) => sum + p.toHouseCents, 0);
@@ -1713,6 +1723,15 @@ export default function CalculateScreen() {
           label: `Bar tip-out from servers (${shareNote(a, barResult!.tipOutShares, 'bar')})`,
           cents: a.calculatedAmount,
         });
+      }
+      for (const pot of barResult!.pots) {
+        for (const d of pot.debtShares ?? []) {
+          if (d.calculatedAmount <= 0) continue;
+          get(d.staffId, d.hoursWorked, 'bar').lines.push({
+            label: `${pot.name}'s tip-out (the bar already took its tips in cash)`,
+            cents: -d.calculatedAmount,
+          });
+        }
       }
       for (const a of barResult!.kitchenShares) {
         if (a.calculatedAmount <= 0) continue;
@@ -2610,13 +2629,13 @@ export default function CalculateScreen() {
               ))}
               {p.cashKeptCents > 0 && (
                 <View style={styles.tipOutRow}>
-                  <Text style={styles.tipOutLabel}>→ Cash the bar kept on the night</Text>
+                  <Text style={styles.tipOutLabel}>→ Tips the bar already took in cash</Text>
                   <Text style={styles.tipOutAmount}>−${centsToDisplay(p.cashKeptCents)}</Text>
                 </View>
               )}
               {p.owesCents > 0 && (
-                <Text style={[styles.tipOutLabel, { color: RED, marginTop: 4 }]}>
-                  The bar kept more cash than its share: collect ${centsToDisplay(p.owesCents)} from the bartenders.
+                <Text style={[styles.tipOutLabel, { color: AMBER, marginTop: 4 }]}>
+                  The bar already took its tips in cash, so its ${centsToDisplay(p.owesCents)} tip-out comes off the bartenders' share of the servers' tip-out.
                 </Text>
               )}
               {[...p.shares].sort(byName).map((a) => (
