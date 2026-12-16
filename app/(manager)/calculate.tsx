@@ -401,8 +401,6 @@ export default function CalculateScreen() {
   const [tipRules, setTipRules] = useState<TipRule[]>(DEFAULT_TIP_RULES);
   const [rulesInfo, setRulesInfo] = useState('Default rules (not set yet)');
   const [barHours, setBarHours] = useState<Record<string, string>>({});
-  // Bar crew changed here (staff id -> what changed), held for approval.
-  const [barEdits, setBarEdits] = useState<Record<string, string>>({});
   // Which bartender's "Swap" list is open, and the loaded night's report id.
   const [swapFor, setSwapFor] = useState<{ pot: string; id: string } | null>(null);
   const [barBusy, setBarBusy] = useState(false);
@@ -666,7 +664,7 @@ export default function CalculateScreen() {
     setSummary(null);
     setHousePoolAllocations(null);
     setBarResult(null);
-    setBarPots([]); setBarEdits({}); setSwapFor(null);
+    setBarPots([]); setSwapFor(null);
     setBarHours({});
     setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
     setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
@@ -817,7 +815,6 @@ export default function CalculateScreen() {
       const h = pushHours[addId];
       setBarHours((prev) => ({ ...prev, [addId]: h !== undefined ? String(h) : '' }));
       if (h !== undefined) setPushFilledIds((prev) => new Set(prev).add(addId));
-      setBarEdits((prev) => ({ ...prev, [addId]: `Put on ${potName} in place of ${nameOf(removeId)}, who had no punch or shift in Push` }));
     }
     setSwapFor(null);
     setSummary(null);
@@ -920,7 +917,7 @@ export default function CalculateScreen() {
       );
       setReportCheck(null);
       setReportValues({});
-      setBarPots([]); setBarEdits({}); setSwapFor(null);
+      setBarPots([]); setSwapFor(null);
       setBarHours({});
       setBarResult(null);
 
@@ -1696,9 +1693,6 @@ export default function CalculateScreen() {
       }
       else if (hoursSourceOf(a.staffId) === 'no_punch') add(a.staffId, a.name, `No punch in Push; scheduled hours used (${a.hoursWorked}h)`);
     }
-    for (const [id, change] of Object.entries(barEdits)) {
-      if (barCrewIds.has(id)) add(id, nameOf(id), change);
-    }
     for (const m of doubleDuty) {
       add(m.id, m.name, `Managed and took tables; Push has ${pushHours[m.id]}h under one position`);
     }
@@ -1714,7 +1708,13 @@ export default function CalculateScreen() {
       const hrs = pushHours[p.id];
       const rv = reportValues[p.id];
       const managerAsServer = p.role === FOH_MANAGER && servers.includes(p as ServerEntry);
-      if (!managerAsServer && hrs !== undefined && hrs > 0) out.push({ id: p.id, name: p.name, why: `Push has ${hrs}h for them` });
+      if (!managerAsServer && hrs !== undefined && hrs > 0) {
+        out.push({
+          id: p.id,
+          name: p.name,
+          why: hoursSourceOf(p.id) === 'no_punch' ? `on the Push schedule for ${hrs}h, but never punched in` : `Push has ${hrs}h for them`,
+        });
+      }
       else if (rv && rv.tipsCents > 0) out.push({ id: p.id, name: p.name, why: `On the report with $${centsToDisplay(rv.tipsCents)} tips` });
     }
     return out;
@@ -2081,7 +2081,7 @@ export default function CalculateScreen() {
       setSummary(null);
       setHousePoolAllocations(null);
       setBarResult(null);
-      setBarPots([]); setBarEdits({}); setSwapFor(null);
+      setBarPots([]); setSwapFor(null);
       setBarHours({});
       setServers((prev) => prev.map((s) => ({ ...s, sales: '', tipsEarned: '', hoursWorked: '', included: true })));
       setSupportStaff((prev) => prev.map((s) => ({ ...s, hoursWorked: '', included: true, reportTipsCents: 0 })));
