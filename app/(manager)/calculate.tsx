@@ -73,6 +73,9 @@ const ROLE_LABELS: Record<string, string> = {
   runner:    'Runner',
   host:      'Host',
   kitchen:   'Kitchen',
+  manager:   'Manager',
+  chef:      'Chef / kitchen manager',
+  support:   'Support',
   house_pool: 'House pool',
 };
 
@@ -82,10 +85,27 @@ const ROLE_EMOJIS: Record<string, string> = {
   runner:    '🏃',
   host:      '🚪',
   kitchen:   '👨‍🍳',
+  manager:   '🧑‍💼',
+  chef:      '🧑‍🍳',
+  support:   '🤝',
 };
 
 const SERVER_ROLES = new Set(['server']);
-const SUPPORT_ROLES = new Set(['bartender', 'runner', 'host', 'kitchen']);
+const SUPPORT_ROLES = new Set(['bartender', 'runner', 'host', 'kitchen', 'support']);
+// Managers share the house pool by hours. Front-of-house managers (GM, AGM,
+// MOD) also appear with the servers: when they take tables, their sales and
+// tips come from the report and they tip out like a server. Back-of-house
+// managers (chef, sous chef, kitchen manager) never tip out.
+const MANAGER_ROLES = new Set(['manager', 'chef']);
+const FOH_MANAGER = 'manager';
+const listedAsServer = (role: string | undefined) => {
+  const r = role?.toLowerCase() ?? '';
+  return SERVER_ROLES.has(r) || r === FOH_MANAGER;
+};
+const listedAsSupport = (role: string | undefined) => {
+  const r = role?.toLowerCase() ?? '';
+  return SUPPORT_ROLES.has(r) || MANAGER_ROLES.has(r);
+};
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 interface ServerEntry {
@@ -490,7 +510,7 @@ export default function CalculateScreen() {
 
         setServers(
           all
-            .filter((s) => SERVER_ROLES.has(s.role?.toLowerCase()))
+            .filter((s) => listedAsServer(s.role))
             .map((s) => {
               const hrs = hoursMap[s.id];
               if (hrs !== undefined) filledIds.add(s.id);
@@ -501,13 +521,14 @@ export default function CalculateScreen() {
                 sales: '',
                 tipsEarned: '',
                 hoursWorked: hrs !== undefined ? String(hrs) : '',
-                included: true,
+                // A manager is only on as a server when they took tables.
+                included: s.role?.toLowerCase() !== FOH_MANAGER,
               };
             }),
         );
         setSupportStaff(
           all
-            .filter((s) => SUPPORT_ROLES.has(s.role?.toLowerCase()))
+            .filter((s) => listedAsSupport(s.role))
             .map((s) => {
               const hrs = hoursMap[s.id];
               if (hrs !== undefined) filledIds.add(s.id);
@@ -971,14 +992,16 @@ export default function CalculateScreen() {
     setServers((prev) => prev.map((s) => {
       const row = reportMap[s.id];
       if (!row) return crewIds.has(s.id) ? { ...s, included: false } : s;
-      return { ...s, included: true, sales: centsToDisplay(row.salesCents), tipsEarned: centsToDisplay(row.tipsCents) };
+      const on = row.tipsCents > 0 || s.role !== FOH_MANAGER;
+      return { ...s, included: on, sales: centsToDisplay(row.salesCents), tipsEarned: centsToDisplay(row.tipsCents) };
     }));
     setSupportStaff((prev) => prev.map((s) => {
       const row = reportMap[s.id];
+      const isManager = MANAGER_ROLES.has(s.role);
       return {
         ...s,
-        included: s.included || (!!row && row.tipsCents > 0),
-        reportTipsCents: row ? row.tipsCents : 0,
+        included: s.included || (!isManager && !!row && row.tipsCents > 0),
+        reportTipsCents: row && !isManager ? row.tipsCents : 0,
       };
     }));
     setSummary(null);
@@ -1185,6 +1208,8 @@ export default function CalculateScreen() {
             included: (() => {
               // $0 tips on the report and none typed in before: no tip-out, left off.
               if (reportRow && reportRow.tipsCents <= 0 && !((allocMap[s.id]?.tips_cents ?? 0) > 0)) return false;
+              // A manager is on as a server only with tips of their own (took tables).
+              if (s.role === FOH_MANAGER) return (!!reportRow && reportRow.tipsCents > 0) || (allocMap[s.id]?.server_sales ?? 0) > 0;
               return crewIds.has(s.id) && !reportRow ? false : (!!allocMap[s.id] || !!reportRow);
             })(),
             sales,
@@ -1208,9 +1233,12 @@ export default function CalculateScreen() {
             // bartenders), so nobody who worked misses their share.
             // A report line with sales but no tips (e.g. a bartender who rang in
             // one item) doesn't switch them on by itself.
-            included: !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
+            // A manager's own tips are paid through the server list (with tip-outs).
+            included: MANAGER_ROLES.has(s.role)
+              ? (!!allocMap[s.id] && (allocMap[s.id].server_sales ?? 0) === 0) || (hrs !== undefined && hrs > 0)
+              : !!allocMap[s.id] || (!!reportRow && reportRow.tipsCents > 0) || (hrs !== undefined && hrs > 0),
             hoursWorked: hrs !== undefined ? String(hrs) : savedHours(s.id),
-            reportTipsCents: reportRow ? reportRow.tipsCents : 0,
+            reportTipsCents: reportRow && !MANAGER_ROLES.has(s.role) ? reportRow.tipsCents : 0,
           };
         }),
       );
@@ -1568,7 +1596,8 @@ export default function CalculateScreen() {
       if (p.included || zeroTipIds.has(p.id)) continue;
       const hrs = pushHours[p.id];
       const rv = reportValues[p.id];
-      if (hrs !== undefined && hrs > 0) out.push({ id: p.id, name: p.name, why: `Push has ${hrs}h for them` });
+      const managerAsServer = p.role === FOH_MANAGER && servers.includes(p as ServerEntry);
+      if (!managerAsServer && hrs !== undefined && hrs > 0) out.push({ id: p.id, name: p.name, why: `Push has ${hrs}h for them` });
       else if (rv && rv.tipsCents > 0) out.push({ id: p.id, name: p.name, why: `On the report with $${centsToDisplay(rv.tipsCents)} tips` });
     }
     return out;

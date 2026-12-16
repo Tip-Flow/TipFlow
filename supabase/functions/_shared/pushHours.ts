@@ -11,6 +11,12 @@ const NEW_HIRE_ROLES: Record<string, string> = {
   runner: 'runner', runners: 'runner', busser: 'runner', bussers: 'runner', bus: 'runner',
   host: 'host', hosts: 'host', hostess: 'host', hostesses: 'host',
   kitchen: 'kitchen', cook: 'kitchen', 'line cook': 'kitchen', 'prep cook': 'kitchen', prep: 'kitchen', dishwasher: 'kitchen',
+  // Managers: front of house (share the pool; tip out only when they take tables)
+  'general manager': 'manager', 'assistant general manager': 'manager', 'agm': 'manager', 'gm': 'manager',
+  'manager on duty': 'manager', 'mod': 'manager', 'floor manager': 'manager', 'manager': 'manager',
+  // and back of house (share the pool; never tip out)
+  'sous chef': 'chef', 'head chef': 'chef', 'chef': 'chef', 'executive chef': 'chef', 'chef de cuisine': 'chef',
+  'kitchen manager': 'chef', 'head chef / kitchen manager': 'chef',
 };
 function newHireRole(positionName: string): string | null {
   return NEW_HIRE_ROLES[String(positionName ?? '').toLowerCase().trim()] ?? null;

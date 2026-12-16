@@ -39,14 +39,17 @@ const WHITE = '#e8f0ec';
 const BORDER = '#1f3028';
 
 type BankStatus = 'linked' | 'unlinked';
-type Role = 'server' | 'bartender' | 'runner' | 'kitchen' | 'support';
+type Role = 'server' | 'bartender' | 'runner' | 'host' | 'kitchen' | 'support' | 'manager' | 'chef';
 
 const ROLES: { value: Role; label: string; icon: string }[] = [
   { value: 'server',    label: 'Server',     icon: '🍽️' },
   { value: 'bartender', label: 'Bartender',  icon: '🍸' },
   { value: 'runner',    label: 'Runner',     icon: '🏃' },
+  { value: 'host',      label: 'Host',       icon: '🚪' },
   { value: 'kitchen',   label: 'Kitchen',    icon: '👨‍🍳' },
   { value: 'support',   label: 'Support',    icon: '🤝' },
+  { value: 'manager',   label: 'Manager (GM, AGM, MOD)', icon: '🧑‍💼' },
+  { value: 'chef',      label: 'Chef / Sous / KM',       icon: '🧑‍🍳' },
 ];
 
 interface StaffMember {
