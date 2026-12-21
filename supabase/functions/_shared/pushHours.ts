@@ -22,6 +22,15 @@ function newHireRole(positionName: string): string | null {
   return NEW_HIRE_ROLES[String(positionName ?? '').toLowerCase().trim()] ?? null;
 }
 
+// The role someone worked tonight: the position with the most worked hours,
+// else the one they were scheduled for. null when Push's title isn't known.
+function nightRole(parts: Array<{ hours: number; position: string; counted: boolean }>, fallback: string): string | null {
+  const byPos = new Map<string, number>();
+  for (const p of parts) if (p.counted && p.position) byPos.set(p.position, (byPos.get(p.position) ?? 0) + p.hours);
+  const top = [...byPos].sort((a, b) => b[1] - a[1])[0]?.[0] ?? fallback;
+  return newHireRole(top);
+}
+
 // Labour types that represent non-worked time — excluded from hour totals
 const NON_WORKED_TYPES = new Set(['vac', 'vacation', 'pto', 'holiday', 'stat', 'sick', 'leave']);
 
@@ -38,6 +47,9 @@ export interface PushHoursEntry {
   // 'schedule': a salaried person's scheduled shift. 'no_punch': scheduled but
   // no punch in Push, so the scheduled hours are used and need approval.
   hours_source?: 'punches' | 'schedule' | 'no_punch';
+  // What they worked tonight by Push's position (most hours), as a Mise role:
+  // e.g. a server who punched in as bartender, or worked the night as manager.
+  night_role?: string | null;
 }
 
 // Salaried staff come through Push's labour report as one 'reg' line of their
@@ -166,6 +178,9 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
   } catch (e) {
     console.warn('[pushHours] schedule lookup failed; hours left as Push sent them:', e instanceof Error ? e.message : String(e));
   }
+  // The position on their scheduled shift tonight (for people with no punch).
+  const scheduledPosition = (id: string) =>
+    shifts.filter((s) => s.employeeId === id).map((s) => s.positionName).find((p) => !!p) ?? '';
   const scheduledHours = (id: string) =>
     Math.round(shifts.filter((s) => s.employeeId === id).reduce((t, s) => t + shiftHours(s), 0) * 100) / 100;
 
@@ -192,7 +207,7 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
       if (!staffId) continue;
       const hours = scheduledHours(id);
       if (hours <= 0) continue;
-      hoursPerEmployee.set(key, { name: staffName.get(staffId) ?? key, hours, positionName: '' });
+      hoursPerEmployee.set(key, { name: staffName.get(staffId) ?? key, hours, positionName: scheduledPosition(id) });
       noPunch.add(key);
     }
   }
@@ -218,6 +233,7 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
       employee_name: employeeName, staff_member_id: staffMemberId, hours, position_name: positionName, push_key: pushKey,
       parts: partsPerEmployee.get(pushKey) ?? [],
       hours_source: noPunch.has(pushKey) ? 'no_punch' : salariedFromSchedule.has(pushKey) ? 'schedule' : 'punches',
+      night_role: nightRole(partsPerEmployee.get(pushKey) ?? [], positionName),
     });
   }
 

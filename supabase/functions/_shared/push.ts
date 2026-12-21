@@ -178,6 +178,8 @@ export interface ScheduledShift {
   end: string;
   breakMinutes: number;
   published: boolean;
+  /** The position they were scheduled for, when Push sends one ('' if not). */
+  positionName: string;
 }
 
 // Push's published schedule for a date range. Used only for salaried staff,
@@ -198,6 +200,9 @@ export async function getScheduledShifts(companyId: number, startDate: string, e
       end: String(d.end ?? ''),
       breakMinutes: Number(r.breakMinutes ?? 0) || 0,
       published: r.published !== false,
+      positionName: String(
+        r.positionName ?? r.position_name ?? (r.position as Record<string, unknown> | undefined)?.name ?? '',
+      ),
     };
   });
 }

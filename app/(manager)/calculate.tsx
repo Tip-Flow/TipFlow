@@ -128,6 +128,8 @@ interface SupportEntry {
   // end-of-night report (e.g. a bar pot or a host who rang in sales).
   // Paid to them as-is, on top of any tip-out or pool share.
   reportTipsCents: number;
+  /** Listed here for this night only: Push has them working this role tonight. */
+  tonight?: boolean;
 }
 
 // The confirmed report's tips per matched staff member, kept so Calculate
@@ -237,6 +239,8 @@ type PushEntry = {
   // Where the hours came from: punches, a salaried person's schedule, or the
   // schedule because there was no punch (held for approval).
   hours_source?: 'punches' | 'schedule' | 'no_punch';
+  // The role they worked tonight by Push's position (e.g. 'bartender', 'manager').
+  night_role?: string | null;
 };
 
 // Hours worth a second look before payout: a stray punch or a missed clock-out.
@@ -769,6 +773,15 @@ export default function CalculateScreen() {
     return s.included && s.role === FOH_MANAGER && !!rv && (rv.salesCents > 0 || rv.tipsCents > 0) && (pushHours[s.id] ?? 0) > 0;
   });
   const nameOf = (id: string) => directory.find((d) => d.id === id)?.name ?? 'Unknown';
+  // Worked as bartender tonight in Push, but on no bar and not counted as one.
+  const bartendersOffBar = pushLoadedForNight
+    ? (pushCache ?? [])
+      .filter((e) => e.night_role === 'bartender' && !!e.staff_member_id && e.hours > 0)
+      .map((e) => ({ id: e.staff_member_id as string, hours: e.hours }))
+      .filter(({ id }) => !barCrewIds.has(id)
+        && !supportStaff.some((x) => x.id === id && x.included && x.role === 'bartender')
+        && !servers.some((x) => x.id === id && x.included && (reportValues[id]?.tipsCents ?? 0) > 0))
+    : [];
   // People Push has hours for tonight who could have worked the bar instead.
   const swapOptions = swapFor && pushLoadedForNight
     ? (pushCache ?? [])
@@ -776,19 +789,23 @@ export default function CalculateScreen() {
         && !servers.some((s) => s.id === e.staff_member_id && s.included && (reportValues[s.id]?.tipsCents ?? 0) > 0))
       .map((e) => {
         const d = directory.find((x) => x.id === e.staff_member_id);
-        return { id: e.staff_member_id as string, name: d?.name ?? e.employee_name ?? 'Unknown', role: d?.role ?? '', hours: e.hours };
+        return {
+          id: e.staff_member_id as string, name: d?.name ?? e.employee_name ?? 'Unknown',
+          role: e.night_role === 'bartender' ? 'bartender tonight' : (d?.role ?? ''), hours: e.hours,
+        };
       })
-      .sort((a, b) => Number(b.role === 'bartender') - Number(a.role === 'bartender') || a.name.localeCompare(b.name))
+      .sort((a, b) => Number(b.role.startsWith('bartender')) - Number(a.role.startsWith('bartender'))
+        || Number(b.role === 'bartender tonight') - Number(a.role === 'bartender tonight') || a.name.localeCompare(b.name))
     : [];
 
   // Swap or remove someone on a bar. Saved to the night's report too, so the
   // change sticks when the night is loaded again.
-  async function changeBarCrew(potName: string, removeId: string, addId: string | null) {
+  async function changeBarCrew(potName: string, removeId: string | null, addId: string | null) {
     const pot = barPots.find((p) => p.name === potName);
     if (!pot) return;
     const ids = pot.staffIds.filter((x) => x !== removeId).concat(addId && !pot.staffIds.includes(addId) ? [addId] : []);
     if (ids.length === 0) {
-      showAlert('A bar needs someone', `Swap ${nameOf(removeId)} for whoever worked ${potName}, or type their hours.`);
+      showAlert('A bar needs someone', `Swap ${removeId ? nameOf(removeId) : 'them'} for whoever worked ${potName}, or type their hours.`);
       return;
     }
     if (nightReportId && pot.key) {
@@ -809,7 +826,7 @@ export default function CalculateScreen() {
     setBarPots((prev) => prev.map((p) => (p.name === potName ? { ...p, staffIds: ids } : p)));
     // Whoever came off the bar didn't work tonight: switch them off, or they'd
     // drop into Support Staff still counted as a bartender with no hours.
-    if (!barPots.some((p) => p.name !== potName && p.staffIds.includes(removeId))) {
+    if (removeId && !barPots.some((p) => p.name !== potName && p.staffIds.includes(removeId))) {
       setSupportStaff((prev) => prev.map((x) => (x.id === removeId ? { ...x, included: false } : x)));
     }
     if (addId) {
@@ -1341,6 +1358,23 @@ export default function CalculateScreen() {
         }),
       );
 
+      // Worked a house-pool role tonight by Push's position (e.g. a server who
+      // ran the night as manager): listed under Support Staff for this night.
+      const people = directory.length ? directory : allStaff;
+      const tonightExtra: SupportEntry[] = [];
+      for (const e of pushEmployees ?? []) {
+        const id = e.staff_member_id;
+        const role = e.night_role ?? '';
+        if (!id || !role || role === 'bartender' || !listedAsSupport(role) || crewIds.has(id)) continue;
+        if (supportStaff.some((x) => x.id === id && !x.tonight)) continue;
+        const hrs = hoursMap[id];
+        const person = people.find((d) => d.id === id);
+        if (!person || !(hrs > 0)) continue;
+        filledIds.add(id);
+        tonightExtra.push({ id, name: person.name, role, hoursWorked: String(hrs), included: true, reportTipsCents: 0, tonight: true });
+      }
+      setSupportStaff((prev) => [...prev.filter((x) => !x.tonight), ...tonightExtra]);
+
       for (const id of crewIds) if (hoursMap[id] !== undefined) filledIds.add(id);
       setPushFilledIds(filledIds);
       setSquirrelFilledIds(salesFilledIds);
@@ -1709,8 +1743,10 @@ export default function CalculateScreen() {
   function computeSwitchedOff(): Array<{ id: string; name: string; why: string }> {
     const out: Array<{ id: string; name: string; why: string }> = [];
     const zeroTipIds = new Set(zeroTipOff.map((z) => z.id));
+    const onElsewhere = (id: string) =>
+      barCrewIds.has(id) || servers.some((x) => x.id === id && x.included) || supportStaff.some((x) => x.id === id && x.included);
     for (const p of [...servers, ...supportStaff]) {
-      if (p.included || zeroTipIds.has(p.id)) continue;
+      if (p.included || zeroTipIds.has(p.id) || onElsewhere(p.id)) continue;
       const hrs = pushHours[p.id];
       const rv = reportValues[p.id];
       const managerAsServer = p.role === FOH_MANAGER && servers.includes(p as ServerEntry);
@@ -2280,7 +2316,7 @@ export default function CalculateScreen() {
           )}
         </View>
       )}
-      {!correction && activeShiftId && (barNotInPush.length > 0 || doubleDuty.length > 0) && (
+      {!correction && activeShiftId && (barNotInPush.length > 0 || doubleDuty.length > 0 || bartendersOffBar.length > 0) && (
         <View style={[styles.card, { paddingHorizontal: 16, paddingVertical: 12, gap: 6, borderWidth: 1, borderColor: AMBER }]}>
           <Text style={{ color: AMBER, fontWeight: '700' }}>Needs a look before you pay</Text>
           {barNotInPush.map((id) => (
@@ -2288,6 +2324,22 @@ export default function CalculateScreen() {
               • {nameOf(id)} is on {barPots.find((p) => p.staffIds.includes(id))?.name ?? 'the bar'}, but Push has no punch or shift for them this night.
               Under Bar: type their hours, swap them for whoever worked, or remove them.
             </Text>
+          ))}
+          {bartendersOffBar.map((b) => (
+            <View key={`off-${b.id}`} style={{ gap: 4 }}>
+              <Text style={{ color: MUTED, lineHeight: 19 }}>
+                • {nameOf(b.id)} worked as bartender tonight in Push ({b.hours}h) but isn't on a bar.
+              </Text>
+              {barPots.length > 0 && (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 16, paddingLeft: 12 }}>
+                  {barPots.map((p) => (
+                    <Pressable key={p.name} disabled={barBusy} onPress={() => changeBarCrew(p.name, null, b.id)}>
+                      <Text style={{ color: BLUE, fontWeight: '700' }}>Add to {p.name}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+            </View>
           ))}
           {doubleDuty.map((m) => (
             <Text key={`dd-${m.id}`} style={{ color: MUTED, lineHeight: 19 }}>
@@ -2652,7 +2704,7 @@ export default function CalculateScreen() {
                     {ROLE_EMOJIS[s.role] ?? ''} {s.name}
                   </Text>
                   <View style={styles.staffRoleRow}>
-                    <Text style={styles.staffRole}>{ROLE_LABELS[s.role] ?? s.role}</Text>
+                    <Text style={styles.staffRole}>{ROLE_LABELS[s.role] ?? s.role}{s.tonight ? ' tonight (Push)' : ''}</Text>
                     {pushFilledIds.has(s.id) && (
                       <Text style={[styles.pushBadge, hoursSourceOf(s.id) === 'no_punch' && { color: AMBER }]}>{hoursTag(s.id)}</Text>
                     )}

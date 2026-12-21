@@ -184,9 +184,12 @@ export default function ReportsScreen() {
   // Push hours for the night under review (staff id -> hours), so the bar
   // list shows who actually worked. null = not loaded (or Push has nothing yet).
   const [pushHours, setPushHours] = useState<Record<string, number> | null>(null);
+  // Who Push has working as bartender that night (staff id -> hours).
+  const [pushBartenders, setPushBartenders] = useState<Record<string, number>>({});
   const reviewDate = review?.report.business_date ?? '';
   useEffect(() => {
     setPushHours(null);
+    setPushBartenders({});
     if (!locationId || !reviewDate) return;
     let cancelled = false;
     (async () => {
@@ -197,10 +200,14 @@ export default function ReportsScreen() {
           });
           if (fnErr || !data?.stored) continue;
           const map: Record<string, number> = {};
-          for (const e of (data.employees ?? []) as Array<{ staff_member_id: string | null; hours: number }>) {
-            if (e.staff_member_id && e.hours > 0) map[e.staff_member_id] = e.hours;
+          const bar: Record<string, number> = {};
+          for (const e of (data.employees ?? []) as Array<{ staff_member_id: string | null; hours: number; night_role?: string | null }>) {
+            if (e.staff_member_id && e.hours > 0) {
+              map[e.staff_member_id] = e.hours;
+              if (e.night_role === 'bartender') bar[e.staff_member_id] = e.hours;
+            }
           }
-          if (!cancelled) setPushHours(map);
+          if (!cancelled) { setPushHours(map); setPushBartenders(bar); }
           return;
         } catch { /* Push hours are a help here, not required */ }
       }
@@ -372,6 +379,11 @@ export default function ReportsScreen() {
         .flatMap((l) => (l.bar_staff_ids ?? []).filter((id) => !pushHours[id]).map((id) => `${staffNames.get(id) ?? 'Unknown'} (${l.pos_employee_name})`));
       if (notInPush.length) {
         notes.push(`⚠ Push has no punch or shift this night for: ${notInPush.join(', ')}. Check they worked the bar.`);
+      }
+      const onABar = new Set(review.lines.filter((l) => l.account_kind === 'bar').flatMap((l) => l.bar_staff_ids ?? []));
+      const offBar = Object.keys(pushBartenders).filter((id) => !onABar.has(id));
+      if (offBar.length) {
+        notes.push(`⚠ Worked as bartender in Push but on no bar: ${offBar.map((id) => staffNames.get(id) ?? 'Unknown').join(', ')}. Add them to the bar they worked.`);
       }
     }
 
@@ -595,6 +607,10 @@ export default function ReportsScreen() {
                 .sort((a, b) => kind === 'bar' && pushHours
                   ? Number(!!pushHours[b.id]) - Number(!!pushHours[a.id])
                   : 0)
+                // and first of all, whoever Push has working as bartender that night
+                .sort((a, b) => kind === 'bar'
+                  ? Number(!!pushBartenders[b.id]) - Number(!!pushBartenders[a.id])
+                  : 0)
                 .slice(0, kind === 'bar' ? 15 : 8);
               return (
                 <View key={l.pos_employee_key} style={s.tr}>
@@ -675,7 +691,10 @@ export default function ReportsScreen() {
                           <Text style={s.optionText}>{st.name}</Text>
                           <Text style={s.kind}>
                             {st.role}
-                            {kind === 'bar' && pushHours ? (pushHours[st.id] ? ` · ${pushHours[st.id]}h in Push` : ' · not in Push') : ''}
+                            {kind === 'bar' && pushHours
+                              ? (pushBartenders[st.id] ? ` · bartender tonight · ${pushBartenders[st.id]}h in Push`
+                                : pushHours[st.id] ? ` · ${pushHours[st.id]}h in Push` : ' · not in Push')
+                              : ''}
                           </Text>
                         </Pressable>
                       ))}
