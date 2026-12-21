@@ -28,7 +28,22 @@ function nightRole(parts: Array<{ hours: number; position: string; counted: bool
   const byPos = new Map<string, number>();
   for (const p of parts) if (p.counted && p.position) byPos.set(p.position, (byPos.get(p.position) ?? 0) + p.hours);
   const top = [...byPos].sort((a, b) => b[1] - a[1])[0]?.[0] ?? fallback;
-  return newHireRole(top);
+  return newHireRole(top) ?? roleByKeyword(top);
+}
+
+// Looser match for tonight's role only (never for adding new hires): Push
+// titles like "PM Bartender" or "Server - Patio".
+function roleByKeyword(title: string): string | null {
+  const t = String(title ?? '').toLowerCase();
+  if (!t) return null;
+  if (/kitchen manager|sous|chef/.test(t)) return 'chef';
+  if (/\bmod\b|manager|\bgm\b|\bagm\b/.test(t)) return 'manager';
+  if (/bartend|\bbar\b/.test(t)) return 'bartender';
+  if (/server/.test(t)) return 'server';
+  if (/host/.test(t)) return 'host';
+  if (/runner|bus/.test(t)) return 'runner';
+  if (/cook|dish|prep|kitchen|line/.test(t)) return 'kitchen';
+  return null;
 }
 
 // Labour types that represent non-worked time — excluded from hour totals

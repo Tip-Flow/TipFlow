@@ -192,6 +192,17 @@ export async function getScheduledShifts(companyId: number, startDate: string, e
   if (!res.ok) throw new Error(`Push Operations getScheduledShifts failed (${res.status}): ${rawText.slice(0, 300)}`);
   const result = JSON.parse(rawText);
   const rows: Record<string, unknown>[] = Array.isArray(result) ? result : (result.data ?? result.results ?? []);
+  // Log one raw shift so the field Push uses for the position can be confirmed.
+  if (rows[0]) console.log('[push] getScheduledShifts sample row:', JSON.stringify(rows[0]).slice(0, 1500));
+  // The position can come as a name, or as an object with a name or title.
+  const nameOf = (v: unknown): string => {
+    if (typeof v === 'string') return v;
+    if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>;
+      return String(o.name ?? o.title ?? o.positionName ?? o.label ?? '');
+    }
+    return '';
+  };
   return rows.map((r) => {
     const d = (r.date ?? {}) as Record<string, unknown>;
     return {
@@ -200,9 +211,8 @@ export async function getScheduledShifts(companyId: number, startDate: string, e
       end: String(d.end ?? ''),
       breakMinutes: Number(r.breakMinutes ?? 0) || 0,
       published: r.published !== false,
-      positionName: String(
-        r.positionName ?? r.position_name ?? (r.position as Record<string, unknown> | undefined)?.name ?? '',
-      ),
+      positionName: [r.positionName, r.position_name, r.position, r.positionTitle, r.role, r.roleName, r.job, r.jobName]
+        .map(nameOf).find((n) => n.trim().length > 0) ?? '',
     };
   });
 }
