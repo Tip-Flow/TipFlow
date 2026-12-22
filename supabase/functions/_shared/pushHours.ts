@@ -156,6 +156,22 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
   const links = await loadPushLinks(admin, locationId);
   const rawRows = await getEmployeeLabour(pushCompanyId, date, date);
 
+  // Push position names by id. The schedule sends only the id, so names are
+  // learned from punches (which send both) and kept for every night after.
+  const { data: posLoc } = await admin.from('locations').select('push_positions').eq('id', locationId).maybeSingle();
+  const positionNames: Record<string, string> = { ...((posLoc?.push_positions ?? {}) as Record<string, string>) };
+  let learned = false;
+  for (const row of rawRows) {
+    if (row.positionId && row.positionName && positionNames[row.positionId] !== row.positionName) {
+      positionNames[row.positionId] = row.positionName;
+      learned = true;
+    }
+  }
+  if (learned) {
+    const { error: posErr } = await admin.from('locations').update({ push_positions: positionNames }).eq('id', locationId);
+    if (posErr) console.warn('[pushHours] could not keep position names:', posErr.message);
+  }
+
   // One entry per Push employee (by id when Push sends one), hours added up.
   type Part = { hours: number; position: string; labour_type: string; cost_center: string; counted: boolean };
   const salariedFromSchedule = new Set<string>();
@@ -195,7 +211,8 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
   }
   // The position on their scheduled shift tonight (for people with no punch).
   const scheduledPosition = (id: string) =>
-    shifts.filter((s) => s.employeeId === id).map((s) => s.positionName).find((p) => !!p) ?? '';
+    shifts.filter((s) => s.employeeId === id)
+      .map((s) => s.positionName || positionNames[s.positionId] || '').find((p) => !!p) ?? '';
   const scheduledHours = (id: string) =>
     Math.round(shifts.filter((s) => s.employeeId === id).reduce((t, s) => t + shiftHours(s), 0) * 100) / 100;
 

@@ -124,6 +124,8 @@ export interface EmployeeLabourEntry {
   costs: number;
   labourType: string;
   positionName: string;
+  /** Push's id for the position ('' if not sent). */
+  positionId: string;
   costCenterName: string;
 }
 
@@ -168,6 +170,7 @@ export async function getEmployeeLabour(
     costs: parseFloat(String(r.costs ?? r.totalCosts ?? r.labour_cost ?? 0)) || 0,
     labourType: String(r.labourType ?? r.labour_type ?? r.type ?? ''),
     positionName: String(r.positionName ?? r.position_name ?? r.position ?? ''),
+    positionId: r.positionId != null ? String(r.positionId) : '',
     costCenterName: String(r.costCenterName ?? r.cost_center_name ?? r.cost_center ?? ''),
   }));
 }
@@ -180,6 +183,8 @@ export interface ScheduledShift {
   published: boolean;
   /** The position they were scheduled for, when Push sends one ('' if not). */
   positionName: string;
+  /** Push's id for that position: the schedule sends only this ('' if not). */
+  positionId: string;
 }
 
 // Push's published schedule for a date range. Used only for salaried staff,
@@ -213,6 +218,7 @@ export async function getScheduledShifts(companyId: number, startDate: string, e
       published: r.published !== false,
       positionName: [r.positionName, r.position_name, r.position, r.positionTitle, r.role, r.roleName, r.job, r.jobName]
         .map(nameOf).find((n) => n.trim().length > 0) ?? '',
+      positionId: r.positionId != null ? String(r.positionId) : '',
     };
   });
 }
