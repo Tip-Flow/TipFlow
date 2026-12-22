@@ -65,6 +65,8 @@ export interface PushHoursEntry {
   // What they worked tonight by Push's position (most hours), as a Mise role:
   // e.g. a server who punched in as bartender, or worked the night as manager.
   night_role?: string | null;
+  // No punch: the position id on their scheduled shift, as Push sent it.
+  scheduled_position_id?: string;
 }
 
 // Salaried staff come through Push's labour report as one 'reg' line of their
@@ -266,6 +268,9 @@ export async function syncPushHours(admin: any, locationId: string, pushCompanyI
       parts: partsPerEmployee.get(pushKey) ?? [],
       hours_source: noPunch.has(pushKey) ? 'no_punch' : salariedFromSchedule.has(pushKey) ? 'schedule' : 'punches',
       night_role: nightRole(partsPerEmployee.get(pushKey) ?? [], positionName),
+      ...(noPunch.has(pushKey)
+        ? { scheduled_position_id: shifts.filter((sh) => `id:${sh.employeeId}` === pushKey).map((sh) => sh.positionId).join(',') }
+        : {}),
     });
   }
 
